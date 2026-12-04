@@ -36,7 +36,7 @@ public class AamAccessibilityService extends AccessibilityService {
     private void serve() {
         try (ServerSocket server = new ServerSocket()) {
             server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), PORT));
+            server.bind(new InetSocketAddress("127.0.0.1", PORT));
             while (true) {
                 try (Socket socket = server.accept();
                      BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
@@ -59,6 +59,8 @@ public class AamAccessibilityService extends AccessibilityService {
                                         request.optInt("duration_ms", 300)));
                             } else if ("text".equals(action)) {
                                 response.put("ok", setText(request.optString("text", "")));
+                            } else if ("append".equals(action)) {
+                                response.put("ok", appendText(request.optString("text", "")));
                             } else if ("ping".equals(action)) {
                                 response.put("ok", true);
                             } else {
@@ -123,13 +125,27 @@ public class AamAccessibilityService extends AccessibilityService {
     }
 
     private boolean setText(String text) {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return false;
-        AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        AccessibilityNodeInfo focused = focusedInput();
         if (focused == null) return false;
         Bundle arguments = new Bundle();
         arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
         return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments);
+    }
+
+    private boolean appendText(String text) {
+        AccessibilityNodeInfo focused = focusedInput();
+        if (focused == null) return false;
+        CharSequence current = focused.getText();
+        String combined = (current == null ? "" : current.toString()) + text;
+        Bundle arguments = new Bundle();
+        arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined);
+        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments);
+    }
+
+    private AccessibilityNodeInfo focusedInput() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return null;
+        return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
     }
 
     private static void dumpNode(AccessibilityNodeInfo node, StringBuilder xml) {

@@ -40,7 +40,7 @@ type AppInput struct {
 
 type UIInput struct {
 	Action           string      `json:"action,omitempty" jsonschema:"snapshot, tap, type, key, swipe, scroll, wait, or batch"`
-	Mode             string      `json:"mode,omitempty" jsonschema:"snapshot mode: auto, tree, or screenshot; screenshot is fastest"`
+	Mode             string      `json:"mode,omitempty" jsonschema:"snapshot mode: auto, tree, or screenshot; prefer tree when helper/uiautomator is available"`
 	Ref              string      `json:"ref,omitempty" jsonschema:"element ref from snapshot mode=tree; requires generation"`
 	Generation       int         `json:"generation,omitempty" jsonschema:"generation returned by snapshot; required when ref is set"`
 	X                *int        `json:"x,omitempty" jsonschema:"device pixel x for coordinate tap"`
@@ -174,7 +174,7 @@ func Register(server *mcp.Server, session *Session) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ui",
-		Description: "Observe and control the Android UI. For fastest observation use snapshot mode=screenshot plus coordinate taps; use mode=tree when element refs are needed; use batch for multi-step flows.",
+		Description: "Observe and control the Android UI. Prefer snapshot mode=tree when the accessibility helper or uiautomator is available; use mode=screenshot only when the tree is unavailable, for canvas/WebView/game content, or for visual evidence. Use batch for multi-step flows.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input UIInput) (*mcp.CallToolResult, any, error) {
 		switch input.Action {
 		case "snapshot":
@@ -187,7 +187,7 @@ func Register(server *mcp.Server, session *Session) {
 				if err != nil {
 					return nil, nil, err
 				}
-				return screenshotResult(capture, "screenshot", "fast screenshot snapshot; use coordinate taps"), nil, nil
+				return screenshotResult(capture, "screenshot", "screenshot snapshot; prefer tree when available, use coordinates for visual-only UI"), nil, nil
 			}
 			output, err := session.Snapshot(ctx, input.MaxElements, input.IncludeInvisible)
 			if err != nil && isUIUnavailable(err) {
@@ -270,7 +270,7 @@ func Register(server *mcp.Server, session *Session) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "screen",
-		Description: "Capture a PNG screenshot with screen size and generation metadata. Fastest observation path; use for coordinate taps and visual evidence.",
+		Description: "Capture a PNG screenshot with screen size and generation metadata. Use only when the UI tree is unavailable, for canvas/WebView/game content, or when visual evidence is needed.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input ScreenInput) (*mcp.CallToolResult, any, error) {
 		if input.Action != "" && input.Action != "capture" {
 			return nil, nil, fmt.Errorf("UNSUPPORTED: screen action %q", input.Action)

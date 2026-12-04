@@ -64,14 +64,7 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | MuMu + a11y helper `ui.tap` p50 | — | **5ms**（3–8ms） |
 | 5 次坐标 tap batch p50 | **403ms** | **171ms** |
 
-关键结论：**纯 ADB 的 UI 树在 AVD 上就是约 2 秒**，这是 `uiautomator` 启动 + idle wait 的成本；真正的“丝滑”组合是：
-
-```text
-ui.snapshot mode=screenshot  ->  看画面（0.3–0.7s）
-ui.tap x/y                   ->  点（20–35ms）
-```
-
-需要元素 ref 时再用 `mode=tree`；MuMu 上安装可选 helper 后 tree 可降到几十毫秒。
+关键结论：**能走 tree 就优先走 tree**。MuMu 安装可选 helper 后 tree 热路径约 33ms（实测也有 10ms 级），远快于全屏截图（0.3–1s）；AVD 的 `uiautomator` tree 约 2s，这是平台成本。截图只在 tree 不可用、自绘/WebView/游戏内容或需要视觉证据时使用。
 
 ## 它是怎么工作的
 
@@ -173,6 +166,14 @@ bin/aam-mcp --a11y-port 27183 # 显式端口，等价于 on
 
 helper 是高权限无障碍服务：能读取全屏、注入手势。只在测试模拟器使用；卸载/恢复方法见 [tools/a11y-helper/README.md](tools/a11y-helper/README.md)。
 
+## 稳定性细节
+
+- 动作超时在拿到 session 锁之后才开始计时；排队等待慢截图不会把后续 tap 的预算耗尽。
+- 请求取消/超时不会误杀健康的 a11y helper；只有真实的 helper 调用失败才进入退避。
+- Unicode 输入在有 helper 时走 `ACTION_SET_TEXT` / append；纯 ADB 模式仍只支持 printable ASCII。
+- batch 的 swipe 也走 helper；`generation=0` 在 batch 内表示“用最近一次 snapshot”。
+- MuMu 连续拉起大量 App 后请及时 `app.stop`，否则设备侧 `dumpsys` / `uiautomator` 会被系统负载拖到超时。
+
 ## 工具面
 
 | 工具 | actions |
@@ -187,9 +188,9 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 
 `ui.snapshot` 两种模式：
 
-- `mode=screenshot`：PNG + `screen/generation/stale/bytes` 元数据，适合看画面 + 坐标点击。
-- `mode=tree`：元素 ref + generation，适合精确点击；AVD 上走 uiautomator，MuMu 上可走 helper。
-- `mode=auto`（默认）：能走 tree 就走 tree，不能就走 screenshot。
+- `mode=tree`（首选）：元素 ref + generation，适合精确点击；MuMu 上走 helper（热态约 33ms），AVD 上走 uiautomator（约 2s）。
+- `mode=screenshot`：PNG + `screen/generation/stale/bytes` 元数据，只在 tree 不可用、自绘/WebView/游戏内容或需要视觉证据时使用。
+- `mode=auto`（默认）：能走 tree 就走 tree，不能才走 screenshot。
 
 ## 安全边界
 
@@ -212,7 +213,8 @@ go vet ./...
 
 ## 已知限制
 
-- 纯 ADB 的 UI 树受 `uiautomator` 启动 + idle wait 限制，AVD 上约 2 秒；要毫秒级 tree 需要可选 helper。
+- 纯 ADB 的 UI 树受 `uiautomator` 启动 + idle wait 限制，AVD 上约 2 秒；MuMu 上安装可选 helper 后 tree 热路径约 10–50ms。
+- MuMu 连续拉起大量 App 且不清理后台时，系统负载会把 `dumpsys` / `uiautomator` 拖到 15s 超时。批量测试请每个 App 后 `app.stop`，或分批执行。
 - 部分 Android 13+ AVD 对 sideload 无障碍服务有 restricted settings 限制；此时自动回退 `uiautomator`。
 - v1 不接真机；真机需要显式 allowlist/能力开关后再启用。
 - 竞品 mobile-mcp / iksnerd / Badger 尚未完成同机同场景 benchmark；当前只宣称自身实测数据，不宣称全面领先。

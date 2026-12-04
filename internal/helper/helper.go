@@ -118,3 +118,8 @@ func (c *Client) SetText(ctx context.Context, text string) error {
 	_, err := c.call(ctx, map[string]any{"action": "text", "text": text})
 	return err
 }
+
+func (c *Client) AppendText(ctx context.Context, text string) error {
+	_, err := c.call(ctx, map[string]any{"action": "append", "text": text})
+	return err
+}

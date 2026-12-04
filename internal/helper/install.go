@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	Package = "com.aam.helper"
-	Service = "com.aam.helper/com.aam.helper.AamAccessibilityService"
+	Package     = "com.aam.helper"
+	Service     = "com.aam.helper/com.aam.helper.AamAccessibilityService"
+	DefaultPort = 27183
 )
 
 func Installed(ctx context.Context, client *adb.Client) (bool, error) {
@@ -78,15 +79,19 @@ func Disable(ctx context.Context, client *adb.Client) error {
 		return err
 	}
 	next := removeService(output, Service)
-	if _, err := client.Shell(ctx, "settings", "put", "secure", "enabled_accessibility_services", next); err != nil {
-		return err
-	}
 	if strings.TrimSpace(next) == "" {
+		// `settings put ... ""` is rejected by some Android builds; delete the
+		// setting instead when no services remain.
+		if _, err := client.Shell(ctx, "settings", "delete", "secure", "enabled_accessibility_services"); err != nil {
+			return err
+		}
 		if _, err := client.Shell(ctx, "settings", "put", "secure", "accessibility_enabled", "0"); err != nil {
 			return err
 		}
+		return nil
 	}
-	return nil
+	_, err = client.Shell(ctx, "settings", "put", "secure", "enabled_accessibility_services", next)
+	return err
 }
 
 func Uninstall(ctx context.Context, client *adb.Client) error {

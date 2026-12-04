@@ -87,7 +87,7 @@ func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
 		}
 		if message == "" {
 			if cmdCtx.Err() == context.DeadlineExceeded {
-				message = fmt.Sprintf("timeout after %s", timeout)
+				message = "timeout: context deadline exceeded"
 			} else {
 				message = err.Error()
 			}
@@ -171,6 +171,10 @@ func IsEmulator(device Device) bool {
 	if strings.HasPrefix(serial, "emulator-") {
 		return true
 	}
+	return HasEmulatorIdentity(device)
+}
+
+func HasEmulatorIdentity(device Device) bool {
 	identity := strings.ToLower(strings.Join([]string{
 		device.Model, device.Product, device.Device,
 	}, " "))
@@ -228,14 +232,20 @@ func (c *Client) GetProp(ctx context.Context, name string) (string, error) {
 	return strings.TrimSpace(output), nil
 }
 
-var sizePattern = regexp.MustCompile(`(?m)(?:Physical|Override) size:\s*(\d+)x(\d+)`)
+var (
+	overrideSizePattern = regexp.MustCompile(`(?m)Override size:\s*(\d+)x(\d+)`)
+	physicalSizePattern = regexp.MustCompile(`(?m)Physical size:\s*(\d+)x(\d+)`)
+)
 
 func (c *Client) ScreenSize(ctx context.Context) (int, int, error) {
 	output, err := c.Shell(ctx, "wm", "size")
 	if err != nil {
 		return 0, 0, err
 	}
-	match := sizePattern.FindStringSubmatch(output)
+	match := overrideSizePattern.FindStringSubmatch(output)
+	if len(match) != 3 {
+		match = physicalSizePattern.FindStringSubmatch(output)
+	}
 	if len(match) != 3 {
 		return 0, 0, fmt.Errorf("SCREEN_SIZE_UNAVAILABLE: %s", strings.TrimSpace(output))
 	}
@@ -271,6 +281,7 @@ func (c *Client) Density(ctx context.Context) (int, error) {
 var focusPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`mCurrentFocus=Window\{[^ ]+ [^ ]+ ([^/]+)/`),
 	regexp.MustCompile(`mResumedActivity:.*? ([A-Za-z0-9_.]+)/`),
+	regexp.MustCompile(`topResumedActivity=ActivityRecord\{[^ ]+ [^ ]+ ([^/]+)/`),
 }
 
 func (c *Client) ForegroundPackage(ctx context.Context) (string, error) {
@@ -292,7 +303,7 @@ func (c *Client) ForegroundPackage(ctx context.Context) (string, error) {
 			return match[1], nil
 		}
 	}
-	return "", nil
+	return "", fmt.Errorf("FOREGROUND_UNKNOWN: no focused package in dumpsys output")
 }
 
 func (c *Client) ResolveLauncher(ctx context.Context, packageName string) (string, error) {

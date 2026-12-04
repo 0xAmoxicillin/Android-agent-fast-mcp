@@ -58,9 +58,73 @@ Results:
 
 Notes:
 
-- `uiautomator dump` is the slow path on this AVD: raw adb measurements were ~2.0s with `--compressed` and ~2.3–2.6s without; MCP `mode=tree` ranged 2.0–3.2s depending on the page. `screencap -p` was ~0.16s raw, but MCP screenshot mode ranged ~0.29–0.89s with image transfer and page complexity. `mode=screenshot` is therefore the fast observation path; `mode=tree` is for element refs.
+- `uiautomator dump` is the slow path on this AVD: raw adb measurements were ~2.0s with `--compressed` and ~2.3–2.6s without; MCP `mode=tree` ranged 2.0–3.2s depending on the page. `screencap -p` was ~0.16s raw, but MCP screenshot mode ranged ~0.29–0.89s with image transfer and page complexity. `mode=screenshot` is the fallback/visual path; with the a11y helper, `mode=tree` is the fast path (tens of ms). Without the helper, AVD tree is the ~2s platform cost.
 - MuMu's raw `screencap -p` is currently ~0.63s at 1440x2560, so the earlier 229ms number was not reproduced in this environment. It is kept above as historical data, not as a current claim.
 - The 5-step batch row is five coordinate taps, not a tree snapshot batch; a batch that starts with `mode=tree` is dominated by the ~2s uiautomator dump. An earlier 138ms batch sample was a failed/partial batch and is not a valid 5-step success metric.
 - The a11y-helper rows use the optional `tools/a11y-helper` APK and `--a11y-port 27183`; the first call includes adb forward + connect and can be ~270ms; warm calls were 30–81ms (p50 33ms in the n=10 run; 26–53ms in earlier pages). This mode is opt-in and falls back to pure ADB.
 - AVD and MuMu can coexist: the second test started the AVD on `emulator-5556` while MuMu occupied `emulator-5554`, and `emulator.stop` stopped only the AVD.
 - `ui.tap` is the millisecond path: 18–38ms warm via pure ADB, ~5ms via the optional a11y helper. Pure-ADB snapshot/tree remains dominated by Android's `uiautomator` process startup and UI idle wait; the helper brings warm tree dumps to ~33ms (30–81ms).
+
+## 2026-12-04 三次实测（Codex 接入 / a11y helper 热态）
+
+Environment:
+
+- MuMu `emulator-5554`, Android 12, 1440x2560, density 480, model 2304FPN6DC.
+- `bin/aam-mcp 0.1.0`, args `--adb /opt/homebrew/bin/adb --emulator ... --a11y-mode on`; helper APK 已安装且 `aam.helper/AamAccessibilityService` 已绑定（`session.status` 返回 `a11y_connected=true`、`preferred_backend=a11y`）。
+- Client: Python stdio MCP client, each sample is a full JSON-RPC `tools/call` round trip; no LLM time included.
+- 与上节 AVD/MuMu 不同机，本表只反映这台 MuMu 当前状态。
+
+Results:
+
+| Operation | n | p50 | p90 | p99 | max | payload |
+|---|---:|---:|---:|---:|---:|---:|
+| cold spawn → `initialize` | 1 | 37ms | — | — | — | — |
+| `device.list` | 20 | 11ms | 12ms | 14ms | 14ms | 0.5KB |
+| `session.status` | 10 | 24ms | — | 40ms | 40ms | 1.3KB |
+| `ui.snapshot mode=tree`（a11y） | 30 | 55ms | 61ms | 429ms | 429ms | 26KB |
+| `ui.tap` 坐标 | 30 | 0.9ms | 2.5ms | 7.4ms | 7.4ms | 0.3KB |
+| `ui.tap` by ref | 10 | 1.3ms | — | — | — | 0.3KB |
+| `ui.batch` 5 taps | 5 | 12ms | 24ms | — | 24ms | 1.6KB |
+| `ui.swipe` 300ms | 6 | 2.3ms | 5.8ms | — | 5.8ms | 0.3KB |
+| `ui.key KEYCODE_HOME` | 8 | 52ms | 102ms | — | 102ms | 0.2KB |
+| `screen.capture`（白底设置页） | 6 | 164ms | 167ms | 292ms | 292ms | 337KB |
+| `screen.capture`（壁纸桌面） | 8 | 1991ms | — | 3293ms | 3293ms | 3.3MB |
+| `app.foreground` | 5 | 207ms | 244ms | — | 244ms | 0.2KB |
+| `app.launch` 设置 | 1 | 242ms | — | — | — | — |
+| `log.tail 50` | 5 | 36ms | 42ms | — | 42ms | 29KB |
+| 30-step loop（tree + tap） | 30 | **57ms/step** | — | — | — | 17.5 step/s |
+
+对比（同一台 MuMu，`--a11y-mode off`，无 helper）：
+
+| Operation | p50 | payload |
+|---|---:|---:|
+| `ui.snapshot mode=tree`（screenshot fallback） | 1296ms | 2.55MB |
+| `ui.snapshot mode=auto` | 988ms | 2.55MB |
+| `ui.snapshot mode=screenshot` | 857ms | 2.55MB |
+| `ui.tap` 坐标 | 41ms | 0.3KB |
+
+Notes:
+
+- helper 开/关差距约 **24x**（tree 55ms vs 1296ms）和 **45x**（tap 0.9ms vs 41ms）；纯 ADB 的点击在这一版 MuMu 上也退化到 ~41ms（上节记录为 33ms）。
+- `screen.capture` 的延迟由 PNG 内容决定，不只看分辨率：纯色设置页 164ms / 337KB，复杂壁纸桌面 1.5–2.0s / 3.3MB（raw `adb exec-out screencap -p` 本身就要 665–877ms）。Agent 循环应优先 `mode=tree`，只在必须看画面时截图。
+- tree 的 p99 有 429ms 长尾（helper 偶发重连/空闲等待），p50 稳定在 55ms 左右；`bin/aam-bench --n 20` 交叉验证得到 auto p50 55ms、tap p50 1ms。
+- 2 次 tap 在 1ms 级别，说明坐标点击走的是 helper 的 `dispatchGesture`，不再受 `adb shell input` 进程启动成本影响。
+
+## 2026-12-05 第三方 Agent 复测（MuMu）
+
+来自独立 Agent 的实测，环境同样是 MuMu + `aam-mcp`：
+
+| Operation | Result |
+|---|---:|
+| `aam-mcp` 启动 + `initialize` + `tools/list` | 7.1ms |
+| `device.select` | 12.2ms |
+| `ui.snapshot mode=tree` 冷启动 | 704.8ms |
+| `ui.snapshot mode=tree` 热路径 | **10.2ms** |
+| `screen.capture` 全屏 PNG（1440×2560，约 1.7MB） | **977–1031ms** |
+| 19 个 App 顺序启动平均 | ~2.9s/个 |
+| 5 次 swipe batch（helper） | **17ms** |
+| 5 次单独 swipe | 217ms |
+
+结论：MCP 协议/调度层不是瓶颈；tree 热路径已经进入 10ms 级。全屏截图比 tree 慢约 30–100 倍，所以 **tree 是默认观察路径，截图只做 fallback/视觉证据**。
+
+设备侧注意：连续拉起 19 个 App 且不清理后台时，MuMu 的 `dumpsys` / `uiautomator` 可能触发 15s 超时。上层编排应在每个 App 后 `app.stop`，或分批测试；这不是 MCP 单方面延迟问题。

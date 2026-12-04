@@ -98,3 +98,36 @@ func TestRunTimeout(t *testing.T) {
 		t.Fatalf("timeout took too long: %s", time.Since(start))
 	}
 }
+
+func TestScreenSizePrefersOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-adb")
+	script := `#!/bin/sh
+echo "Physical size: 1080x2400"
+echo "Override size: 720x1280"
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := New(path, "")
+	width, height, err := client.ScreenSize(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if width != 720 || height != 1280 {
+		t.Fatalf("override size ignored: %dx%d", width, height)
+	}
+}
+
+func TestForegroundUnknownReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-adb")
+	script := "#!/bin/sh\necho 'no focus here'\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := New(path, "")
+	if _, err := client.ForegroundPackage(context.Background()); err == nil {
+		t.Fatal("expected FOREGROUND_UNKNOWN error")
+	}
+}

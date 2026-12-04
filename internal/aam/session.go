@@ -61,6 +61,7 @@ type Session struct {
 	snapshotAt       time.Time
 	screen           ScreenInfo
 	screenReady      bool
+	screenCheckedAt  time.Time
 
 	devices       []adb.Device
 	devicesCached time.Time
@@ -138,7 +139,7 @@ type BatchOutput struct {
 	Generation int             `json:"generation"`
 	Stale      bool            `json:"stale"`
 	Completed  bool            `json:"completed"`
-	StoppedAt  int             `json:"stopped_at,omitempty"`
+	StoppedAt  int             `json:"stopped_at"`
 }
 
 type CaptureResult struct {
@@ -208,7 +209,10 @@ func (s *Session) resetUI() {
 	s.snapshotAt = time.Time{}
 	s.screen = ScreenInfo{}
 	s.screenReady = false
+	s.screenCheckedAt = time.Time{}
 	s.uiTreeUnavailableUntil = time.Time{}
+	s.uiautomatorAvailable = false
+	s.lastTreeSource = ""
 	s.closeHelper()
 	s.helperUnavailableUntil = time.Time{}
 	s.helperFailures = 0
@@ -241,15 +245,20 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 		helperCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		if err := helper.Ensure(helperCtx, s.adb.WithSerial(s.serial), s.cfg.A11yAPKPath); err != nil {
+			if helperCtx.Err() != nil {
+				return nil, fmt.Errorf("CANCELLED: %w", helperCtx.Err())
+			}
 			s.helperFailed(err)
 			return nil, err
 		}
 	}
 	hostPort := fmt.Sprintf("tcp:%d", s.cfg.A11yPort)
+	devicePort := fmt.Sprintf("tcp:%d", helper.DefaultPort)
 	// The forward is host-global; remove a stale mapping before binding the
-	// current device.
+	// current device. --a11y-port is the host-side port; the helper always
+	// listens on DefaultPort inside the emulator.
 	_, _ = s.adb.WithSerial("").Run(helperCtx, "forward", "--remove", hostPort)
-	if _, err := s.adb.WithSerial(s.serial).Run(helperCtx, "forward", hostPort, hostPort); err != nil {
+	if _, err := s.adb.WithSerial(s.serial).Run(helperCtx, "forward", hostPort, devicePort); err != nil {
 		s.helperFailed(err)
 		return nil, err
 	}
@@ -267,6 +276,9 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 		}
 	}
 	if lastErr != nil {
+		if helperCtx.Err() != nil {
+			return nil, fmt.Errorf("CANCELLED: %w", helperCtx.Err())
+		}
 		s.helperFailed(lastErr)
 		return nil, lastErr
 	}
@@ -320,12 +332,26 @@ func verifyEmulatorSerialWith(ctx context.Context, client *adb.Client, serial st
 		if device.State != "device" {
 			return fmt.Errorf("DEVICE_NOT_READY: %s is %s", serial, device.State)
 		}
-		if device.Emulator {
-			return nil
-		}
 		qemu, qemuErr := client.WithSerial(serial).GetProp(ctx, "ro.kernel.qemu")
 		if qemuErr == nil && strings.TrimSpace(qemu) == "1" {
 			return nil
+		}
+		if adb.HasEmulatorIdentity(device) {
+			return nil
+		}
+		// MuMu/LDPlayer and similar emulators do not always expose
+		// ro.kernel.qemu. Inspect the full property set for vendor markers
+		// instead of trusting a spoofable "emulator-" serial alone.
+		if props, propsErr := client.WithSerial(serial).Shell(ctx, "getprop"); propsErr == nil {
+			lower := strings.ToLower(props)
+			for _, marker := range []string{
+				"nemu", "mumu", "ldplayer", "bluestacks", "genymotion",
+				"nox", "goldfish", "ranchu", "qemu.hw", "emulator",
+			} {
+				if strings.Contains(lower, marker) {
+					return nil
+				}
+			}
 		}
 		return fmt.Errorf("DEVICE_NOT_SUPPORTED: v1 only supports Android emulators; %s looks like a real device", serial)
 	}
@@ -355,6 +381,9 @@ func (s *Session) ensureSerial(ctx context.Context) error {
 	}
 	for _, device := range devices {
 		if device.State == "device" && device.Emulator {
+			if err := s.verifyEmulatorSerial(ctx, device.Serial); err != nil {
+				continue
+			}
 			s.serial = device.Serial
 			s.adb = s.adb.WithSerial(device.Serial)
 			s.serialVerified = true
@@ -408,6 +437,9 @@ func (s *Session) Select(ctx context.Context, serial string) (map[string]any, er
 			}
 			if !device.Emulator {
 				return nil, fmt.Errorf("DEVICE_NOT_SUPPORTED: %s is not an Android emulator", serial)
+			}
+			if err := s.verifyEmulatorSerial(ctx, serial); err != nil {
+				return nil, err
 			}
 			s.serial = serial
 			s.adb = s.adb.WithSerial(serial)
@@ -541,7 +573,7 @@ func (s *Session) ScreenInfo(ctx context.Context) (ScreenInfo, error) {
 }
 
 func (s *Session) screenInfo(ctx context.Context) (ScreenInfo, error) {
-	if s.screenReady {
+	if s.screenReady && time.Since(s.screenCheckedAt) < 10*time.Second {
 		return s.screen, nil
 	}
 	client, err := s.client()
@@ -555,6 +587,7 @@ func (s *Session) screenInfo(ctx context.Context) (ScreenInfo, error) {
 	density, _ := client.Density(ctx)
 	s.screen = ScreenInfo{Width: width, Height: height, Density: density}
 	s.screenReady = true
+	s.screenCheckedAt = time.Now()
 	return s.screen, nil
 }
 
@@ -595,6 +628,9 @@ func (s *Session) Snapshot(ctx context.Context, maxElements int, includeInvisibl
 }
 
 func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeInvisible bool) (*SnapshotResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
 	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
@@ -606,11 +642,21 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 	}
 	var data []byte
 	source := "uiautomator"
-	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-		if xml, dumpErr := clientHelper.Dump(ctx); dumpErr == nil {
+	helperClient, helperErr := s.ensureHelper(ctx)
+	// ensureHelper may have installed/enabled the helper and consumed the
+	// snapshot budget. Give the actual dump a fresh budget in that case.
+	ctx, renewCancel := renewContext(ctx, snapshotTimeout)
+	defer renewCancel()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	if helperErr == nil {
+		if xml, dumpErr := helperClient.Dump(ctx); dumpErr == nil {
 			data = xml
 			source = "a11y"
 			s.lastTreeSource = "a11y"
+		} else if ctx.Err() != nil {
+			return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
 		} else {
 			s.helperFailed(dumpErr)
 		}
@@ -623,6 +669,9 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 		var dumpErr error
 		data, dumpErr = client.UIHierarchy(ctx)
 		if dumpErr != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
+			}
 			// A failed dump means we no longer know what is on screen. Do not let
 			// an old snapshot stay tappable.
 			s.dirty = true
@@ -673,10 +722,15 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 }
 
 func (s *Session) Tap(ctx context.Context, ref string, generation, x, y int) (*TapResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, tapTimeout)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	// Start the action budget only after the queued call has acquired the
+	// session lock; time spent waiting behind a slow capture is not tap time.
+	ctx, cancel := context.WithTimeout(ctx, tapTimeout)
+	defer cancel()
 	return s.tapLocked(ctx, ref, generation, x, y, true)
 }
 
@@ -711,7 +765,9 @@ func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y in
 		return nil, fmt.Errorf("INVALID_ARGUMENT: tap coordinates must be non-negative")
 	}
 	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-		if tapErr := clientHelper.Tap(ctx, x, y); tapErr == nil {
+		opCtx, cancel := renewContext(ctx, tapTimeout)
+		defer cancel()
+		if tapErr := clientHelper.Tap(opCtx, x, y); tapErr == nil {
 			if invalidate {
 				s.dirty = true
 			}
@@ -719,10 +775,14 @@ func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y in
 				Serial: s.serial, Ref: ref, X: x, Y: y,
 				Generation: s.generation, Stale: invalidate,
 			}, nil
+		} else if opCtx.Err() != nil {
+			return nil, fmt.Errorf("CANCELLED: %w", opCtx.Err())
 		} else {
 			s.helperFailed(tapErr)
 		}
 	}
+	ctx, renewCancel := renewContext(ctx, tapTimeout)
+	defer renewCancel()
 	if _, err := client.Shell(ctx, "input", "tap", strconv.Itoa(x), strconv.Itoa(y)); err != nil {
 		// The tap may have reached the device before the adb call failed.
 		s.dirty = true
@@ -742,10 +802,13 @@ func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y in
 }
 
 func (s *Session) Type(ctx context.Context, text string, clear bool) (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, typeTimeout)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, typeTimeout)
+	defer cancel()
 	return s.typeLocked(ctx, text, clear)
 }
 
@@ -762,36 +825,55 @@ func (s *Session) typeLocked(ctx context.Context, text string, clear bool) (map[
 	if len(text) > 1024 {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: text exceeds 1024 characters")
 	}
-	if strings.Contains(text, "%s") {
-		return nil, fmt.Errorf("INVALID_ARGUMENT: literal %%s is reserved by Android input text; use a helper for this text")
-	}
+	hasNonASCII := false
 	for _, char := range text {
-		if char < 32 || char > 126 {
-			if char > 127 {
-				return nil, fmt.Errorf("UNSUPPORTED_UNICODE: v1 only supports printable ASCII input; use an optional helper for Unicode")
-			}
+		if char < 32 {
 			return nil, fmt.Errorf("INVALID_ARGUMENT: control character %q is not allowed in text", char)
+		}
+		if char > 126 {
+			hasNonASCII = true
 		}
 	}
 	client, err := s.client()
 	if err != nil {
 		return nil, err
 	}
+	// The accessibility helper can set arbitrary CharSequence text (including
+	// Unicode) and can replace a focused field atomically. Use it for Unicode
+	// and for clear=true; pure ASCII append keeps the ADB input semantics.
+	if clear || hasNonASCII {
+		if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
+			opCtx, cancel := renewContext(ctx, typeTimeout)
+			defer cancel()
+			var setErr error
+			if clear {
+				setErr = clientHelper.SetText(opCtx, text)
+			} else {
+				setErr = clientHelper.AppendText(opCtx, text)
+			}
+			if setErr == nil {
+				s.dirty = true
+				return map[string]any{"serial": s.serial, "typed": len(text), "generation": s.generation, "stale": true}, nil
+			}
+			if opCtx.Err() != nil {
+				return nil, fmt.Errorf("CANCELLED: %w", opCtx.Err())
+			}
+			if hasNonASCII {
+				return nil, fmt.Errorf("INPUT_FAILED: accessibility helper could not set text: %w", setErr)
+			}
+			// ASCII clear can still fall back to ADB.
+		} else if hasNonASCII {
+			return nil, fmt.Errorf("UNSUPPORTED_UNICODE: install the a11y helper for Unicode input, or use printable ASCII")
+		}
+	}
+	ctx, renewCancel := renewContext(ctx, typeTimeout)
+	defer renewCancel()
+	if strings.Contains(text, "%s") {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: literal %%s is reserved by Android input text; use a helper for this text")
+	}
 	// Mark stale before mutating: if clear/text fails halfway, old refs must not
 	// remain tappable against a partially edited screen.
 	s.dirty = true
-	if clear {
-		// The accessibility helper can replace a focused field atomically and
-		// does not need the DEL-count guesswork. Fall back to adb input if the
-		// helper is absent or no editable node is focused.
-		if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-			if setErr := clientHelper.SetText(ctx, text); setErr == nil {
-				return map[string]any{"serial": s.serial, "typed": len(text), "generation": s.generation, "stale": true}, nil
-			}
-			// No focused editable node is a normal fallback case; do not mark
-			// the helper connection itself as broken.
-		}
-	}
 	if clear {
 		if err := clearFocusedText(ctx, client, len(text)+32); err != nil {
 			return nil, err
@@ -844,11 +926,27 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
+// renewContext gives an operation a full budget after a potentially slow
+// helper install/enable step. If the original context is still live it is
+// returned unchanged.
+func renewContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return context.WithTimeout(context.Background(), timeout)
+	}
+	return ctx, func() {}
+}
+
 func (s *Session) Key(ctx context.Context, key string) (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
+	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -867,10 +965,13 @@ func (s *Session) Key(ctx context.Context, key string) (map[string]any, error) {
 }
 
 func (s *Session) Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, swipeTimeout)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, swipeTimeout)
+	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -881,21 +982,34 @@ func (s *Session) Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) (ma
 	if err != nil {
 		return nil, err
 	}
+	if err := s.swipeLocked(ctx, client, x1, y1, x2, y2, durationMS); err != nil {
+		return nil, err
+	}
+	s.dirty = true
+	return map[string]any{"serial": s.serial, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stale": true}, nil
+}
+
+func (s *Session) swipeLocked(ctx context.Context, client *adb.Client, x1, y1, x2, y2, durationMS int) error {
 	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-		if swipeErr := clientHelper.Swipe(ctx, x1, y1, x2, y2, durationMS); swipeErr == nil {
-			s.dirty = true
-			return map[string]any{"serial": s.serial, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stale": true}, nil
+		opCtx, cancel := renewContext(ctx, swipeTimeout)
+		defer cancel()
+		if swipeErr := clientHelper.Swipe(opCtx, x1, y1, x2, y2, durationMS); swipeErr == nil {
+			return nil
+		} else if opCtx.Err() != nil {
+			return fmt.Errorf("CANCELLED: %w", opCtx.Err())
 		} else {
 			s.helperFailed(swipeErr)
 		}
+		ctx = opCtx
+	} else {
+		var renewCancel context.CancelFunc
+		ctx, renewCancel = renewContext(ctx, swipeTimeout)
+		defer renewCancel()
 	}
-	s.dirty = true
-	if _, err := client.Shell(ctx, "input", "swipe",
+	_, err := client.Shell(ctx, "input", "swipe",
 		strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2),
-		strconv.Itoa(durationMS)); err != nil {
-		return nil, err
-	}
-	return map[string]any{"serial": s.serial, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stale": true}, nil
+		strconv.Itoa(durationMS))
+	return err
 }
 
 func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[string]any, error) {
@@ -941,13 +1055,21 @@ func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[stri
 }
 
 func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, error) {
-	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
+	if s.cfg.A11yPort > 0 {
+		// Prepare the helper before starting the batch budget; a first-time
+		// install/enable must not consume the batch's own 60s window.
+		_, _ = s.ensureHelper(ctx)
+	}
+	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
 	if len(steps) > 50 {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: batch supports at most 50 steps")
 	}
@@ -1001,12 +1123,20 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 			if step.Y != nil {
 				y = *step.Y
 			}
-			tap, err := s.tapLocked(ctx, step.Ref, step.Generation, x, y, false)
+			generation := step.Generation
+			if step.Ref != "" && generation == 0 {
+				// In a batch, 0 means "use the latest snapshot taken by this
+				// batch" (or the current session snapshot). This makes the
+				// natural [snapshot, tap ref] flow usable without guessing
+				// generation+1.
+				generation = s.generation
+			}
+			tap, err := s.tapLocked(ctx, step.Ref, generation, x, y, false)
 			if err != nil {
 				result.Error = err.Error()
 				// A failed tap may still have reached the device. Keep refs
 				// invalid unless the failure was a pure validation error.
-				if !strings.HasPrefix(err.Error(), "STALE_REF") && !strings.HasPrefix(err.Error(), "INVALID_ARGUMENT") {
+				if !isPureInputError(err) {
 					mutatedSinceSnapshot = true
 				}
 			} else {
@@ -1015,13 +1145,17 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 				mutatedSinceSnapshot = true
 			}
 		case "type":
+			wasDirty := s.dirty
 			_, err := s.typeLocked(ctx, step.Text, step.Clear)
 			result.OK = err == nil
 			if err != nil {
 				result.Error = err.Error()
-				// typeLocked marks dirty before sending clear/text; a partial
-				// failure must leave the old refs invalid.
-				mutatedSinceSnapshot = true
+				// typeLocked marks dirty only after validation and before
+				// sending input. A validation-only failure must not invalidate
+				// the just-taken snapshot.
+				if s.dirty && !wasDirty {
+					mutatedSinceSnapshot = true
+				}
 			} else {
 				mutatedSinceSnapshot = true
 			}
@@ -1051,10 +1185,7 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 				if duration <= 0 {
 					duration = 300
 				}
-				if _, err := client.Shell(ctx, "input", "swipe",
-					strconv.Itoa(*step.X1), strconv.Itoa(*step.Y1),
-					strconv.Itoa(*step.X2), strconv.Itoa(*step.Y2),
-					strconv.Itoa(duration)); err != nil {
+				if err := s.swipeLocked(ctx, client, *step.X1, *step.Y1, *step.X2, *step.Y2, duration); err != nil {
 					result.Error = err.Error()
 					mutatedSinceSnapshot = true
 				} else {
@@ -1111,6 +1242,7 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 		default:
 			result.Error = fmt.Sprintf("UNSUPPORTED: batch action %q", step.Action)
 		}
+		result.Generation = s.generation
 		output.Results = append(output.Results, result)
 		if result.Error != "" {
 			output.StoppedAt = index
@@ -1131,10 +1263,13 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 }
 
 func (s *Session) Capture(ctx context.Context) (*CaptureResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, captureTimeout)
-	defer cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, captureTimeout)
+	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -1149,7 +1284,7 @@ func (s *Session) Capture(ctx context.Context) (*CaptureResult, error) {
 	if err := os.MkdirAll(s.cfg.ScreenshotDir, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(s.cfg.ScreenshotDir, fmt.Sprintf("screen-%s.png", time.Now().Format("20060102-150405.000")))
+	path := filepath.Join(s.cfg.ScreenshotDir, fmt.Sprintf("screen-%d.png", time.Now().UnixNano()))
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return nil, err
 	}
@@ -1479,6 +1614,22 @@ func validPackage(name string) bool {
 
 func validComponent(component string) bool {
 	return componentPattern.MatchString(component)
+}
+
+func isPureInputError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	for _, prefix := range []string{
+		"STALE_REF", "INVALID_ARGUMENT", "ELEMENT_NOT_FOUND",
+		"UNSUPPORTED_UNICODE", "UNSUPPORTED",
+	} {
+		if strings.HasPrefix(message, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isUITreeMissing(err error) bool {

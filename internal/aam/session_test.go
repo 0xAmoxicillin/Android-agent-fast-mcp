@@ -14,6 +14,8 @@ import (
 
 const fakeADB = `#!/bin/sh
 case "$*" in
+  *"-s R58M123456A shell getprop ro.kernel.qemu"*) echo "" ;;
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -220,6 +222,7 @@ func TestSnapshotFailureInvalidatesOldRefs(t *testing.T) {
 	path := filepath.Join(dir, "adb")
 	script := `#!/bin/sh
 case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -261,6 +264,7 @@ func TestBatchSnapshotFailurePreservesDirty(t *testing.T) {
 	path := filepath.Join(dir, "adb")
 	script := `#!/bin/sh
 case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -337,6 +341,7 @@ func TestSnapshotAndTapUseAccessibilityHelper(t *testing.T) {
 	path := filepath.Join(dir, "adb")
 	script := `#!/bin/sh
 case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -373,6 +378,7 @@ func TestScreenCacheRefreshesOnDeviceSwitch(t *testing.T) {
 	path := filepath.Join(dir, "adb")
 	script := `#!/bin/sh
 case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -416,6 +422,7 @@ func TestLogTailByteCap(t *testing.T) {
 	path := filepath.Join(dir, "adb")
 	script := `#!/bin/sh
 case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -458,6 +465,7 @@ func TestTypeQuotesShellMetacharacters(t *testing.T) {
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$AAM_ARGS_LOG"
 case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
   *"devices -l"*)
     echo "List of devices attached"
     echo "emulator-5554 device product:test model:test device:test transport_id:1"
@@ -484,5 +492,116 @@ esac
 	}
 	if _, err := session.Type(context.Background(), "100%s", false); err == nil || !strings.Contains(err.Error(), "literal %s") {
 		t.Fatalf("expected literal %%s rejection, got %v", err)
+	}
+}
+
+func TestTapTimeoutStartsAfterLock(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	session.mu.Lock()
+	go func() {
+		time.Sleep(2200 * time.Millisecond)
+		session.mu.Unlock()
+	}()
+	start := time.Now()
+	if _, err := session.Tap(ctx, "", 0, 10, 20); err != nil {
+		t.Fatalf("tap should get a fresh budget after waiting for the lock: %v", err)
+	}
+	if time.Since(start) < 2*time.Second {
+		t.Fatalf("test did not actually wait for the lock: %s", time.Since(start))
+	}
+}
+
+func TestBatchTapUsesCurrentGeneration(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	batch, err := session.Batch(ctx, []BatchStep{
+		{Action: "snapshot", MaxElements: 10},
+		{Action: "tap", Ref: "e1", Generation: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 2 || !batch.Results[0].OK || !batch.Results[1].OK {
+		t.Fatalf("batch should accept generation=0 after snapshot: %+v", batch)
+	}
+	if batch.Results[1].Generation != batch.Generation {
+		t.Fatalf("batch result generation not populated: %+v", batch)
+	}
+}
+
+func TestTypeUnicodeUsesHelperAppend(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	got := make(chan string, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var request map[string]any
+		_ = json.Unmarshal(line, &request)
+		if action, _ := request["action"].(string); action != "" {
+			got <- action
+		}
+		response, _ := json.Marshal(map[string]any{"ok": true})
+		_, _ = writer.Write(append(response, '\n'))
+		_ = writer.Flush()
+	}()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
+  *"devices -l"*) echo "List of devices attached"; echo "emulator-5554 device product:test model:test device:test transport_id:1" ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens"), A11yPort: port})
+	if _, err := session.Type(context.Background(), "你好", false); err != nil {
+		t.Fatalf("unicode should use helper append: %v", err)
+	}
+	select {
+	case action := <-got:
+		if action != "append" {
+			t.Fatalf("expected helper append, got %q", action)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("helper did not receive append")
+	}
+}
+
+func TestBatchValidationFailureDoesNotInvalidateRefs(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := session.Batch(ctx, []BatchStep{{Action: "type", Text: "你好"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Stale {
+		t.Fatalf("validation-only batch failure must not mark stale: %+v", batch)
+	}
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err != nil {
+		t.Fatalf("refs should remain valid after validation-only failure: %v", err)
 	}
 }
