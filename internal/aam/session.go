@@ -1,0 +1,1496 @@
+package aam
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/adb"
+	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/helper"
+	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/ui"
+)
+
+const (
+	tapTimeout      = 2 * time.Second
+	typeTimeout     = 5 * time.Second
+	keyTimeout      = 2 * time.Second
+	swipeTimeout    = 5 * time.Second
+	snapshotTimeout = 5 * time.Second
+	captureTimeout  = 8 * time.Second
+	installTimeout  = 120 * time.Second
+	batchTimeout    = 60 * time.Second
+	maxWaitMS       = 30000
+	snapshotTTL     = 30 * time.Second
+)
+
+type Config struct {
+	ADBPath         string
+	Serial          string
+	EmulatorPath    string
+	ScreenshotDir   string
+	AllowInstall    bool
+	AllowWipe       bool
+	MaxElements     int
+	Timeout         time.Duration
+	A11yPort        int
+	A11yAutoInstall bool
+	A11yAPKPath     string
+}
+
+type Session struct {
+	mu sync.Mutex
+
+	cfg Config
+	adb *adb.Client
+
+	serial           string
+	serialVerified   bool
+	serialVerifiedAt time.Time
+	generation       int
+	dirty            bool
+	elements         map[string]ui.Element
+	snapshot         *ui.Snapshot
+	snapshotAt       time.Time
+	screen           ScreenInfo
+	screenReady      bool
+
+	devices       []adb.Device
+	devicesCached time.Time
+
+	uiTreeUnavailableUntil time.Time
+
+	helper                 *helper.Client
+	helperSerial           string
+	helperUnavailableUntil time.Time
+	helperFailures         int
+	uiautomatorAvailable   bool
+	lastTreeSource         string
+
+	emulatorProcess *os.Process
+	emulatorSerial  string
+}
+
+type ScreenInfo struct {
+	Width   int `json:"width"`
+	Height  int `json:"height"`
+	Density int `json:"density"`
+}
+
+type SnapshotResult struct {
+	Generation int          `json:"generation"`
+	Screen     ScreenInfo   `json:"screen"`
+	Elements   []ui.Element `json:"elements"`
+	Truncated  bool         `json:"truncated"`
+	Stale      bool         `json:"stale"`
+	Source     string       `json:"source,omitempty"`
+}
+
+type TapResult struct {
+	Serial     string `json:"serial"`
+	Ref        string `json:"ref,omitempty"`
+	X          int    `json:"x"`
+	Y          int    `json:"y"`
+	Generation int    `json:"generation"`
+	Stale      bool   `json:"stale"`
+}
+
+type BatchStep struct {
+	Action           string `json:"action"`
+	Ref              string `json:"ref,omitempty"`
+	Generation       int    `json:"generation,omitempty"`
+	X                *int   `json:"x,omitempty"`
+	Y                *int   `json:"y,omitempty"`
+	Text             string `json:"text,omitempty"`
+	Clear            bool   `json:"clear,omitempty"`
+	Key              string `json:"key,omitempty"`
+	X1               *int   `json:"x1,omitempty"`
+	Y1               *int   `json:"y1,omitempty"`
+	X2               *int   `json:"x2,omitempty"`
+	Y2               *int   `json:"y2,omitempty"`
+	DurationMS       int    `json:"duration_ms,omitempty"`
+	MS               int    `json:"ms,omitempty"`
+	Foreground       string `json:"foreground,omitempty"`
+	MaxElements      int    `json:"max_elements,omitempty"`
+	IncludeInvisible bool   `json:"include_invisible,omitempty"`
+}
+
+type BatchResult struct {
+	Index      int             `json:"index"`
+	Action     string          `json:"action"`
+	OK         bool            `json:"ok"`
+	Error      string          `json:"error,omitempty"`
+	Tap        *TapResult      `json:"tap,omitempty"`
+	Snapshot   *SnapshotResult `json:"snapshot,omitempty"`
+	Generation int             `json:"generation,omitempty"`
+}
+
+type BatchOutput struct {
+	Results    []BatchResult   `json:"results"`
+	Snapshot   *SnapshotResult `json:"snapshot,omitempty"`
+	Generation int             `json:"generation"`
+	Stale      bool            `json:"stale"`
+	Completed  bool            `json:"completed"`
+	StoppedAt  int             `json:"stopped_at,omitempty"`
+}
+
+type CaptureResult struct {
+	Path       string     `json:"path"`
+	MIME       string     `json:"mime"`
+	Bytes      int        `json:"bytes"`
+	Data       []byte     `json:"-"`
+	Serial     string     `json:"serial"`
+	Screen     ScreenInfo `json:"screen"`
+	Generation int        `json:"generation"`
+	Stale      bool       `json:"stale"`
+}
+
+func NewSession(cfg Config) *Session {
+	if cfg.ADBPath == "" {
+		cfg.ADBPath = "adb"
+	}
+	if cfg.MaxElements <= 0 {
+		cfg.MaxElements = 120
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	if cfg.ScreenshotDir == "" {
+		home, _ := os.UserHomeDir()
+		cfg.ScreenshotDir = filepath.Join(home, ".aam", "screenshots")
+	}
+	if cfg.A11yPort > 0 && cfg.A11yAPKPath == "" {
+		if path, err := helper.FindAPK(); err == nil {
+			cfg.A11yAPKPath = path
+		}
+	}
+	client := adb.New(cfg.ADBPath, cfg.Serial)
+	client.Timeout = cfg.Timeout
+	return &Session{
+		cfg:      cfg,
+		adb:      client,
+		serial:   cfg.Serial,
+		elements: map[string]ui.Element{},
+	}
+}
+
+// ConfigureHelper enables the optional accessibility backend. autoInstall
+// means the caller has explicit user consent to install/enable the helper APK
+// on the current device if it is missing.
+func (s *Session) ConfigureHelper(port int, autoInstall bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.A11yPort = port
+	s.cfg.A11yAutoInstall = autoInstall
+	s.cfg.A11yAPKPath = ""
+	if port > 0 {
+		if path, err := helper.FindAPK(); err == nil {
+			s.cfg.A11yAPKPath = path
+		}
+	}
+	s.closeHelper()
+	s.helperUnavailableUntil = time.Time{}
+	s.helperFailures = 0
+}
+
+func (s *Session) resetUI() {
+	s.generation = 0
+	s.dirty = false
+	s.elements = map[string]ui.Element{}
+	s.snapshot = nil
+	s.snapshotAt = time.Time{}
+	s.screen = ScreenInfo{}
+	s.screenReady = false
+	s.uiTreeUnavailableUntil = time.Time{}
+	s.closeHelper()
+	s.helperUnavailableUntil = time.Time{}
+	s.helperFailures = 0
+}
+
+func (s *Session) closeHelper() {
+	if s.helper != nil {
+		_ = s.helper.Close()
+		s.helper = nil
+	}
+	s.helperSerial = ""
+}
+
+func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
+	if s.cfg.A11yPort <= 0 {
+		return nil, fmt.Errorf("accessibility helper is disabled")
+	}
+	if time.Now().Before(s.helperUnavailableUntil) {
+		return nil, fmt.Errorf("accessibility helper is temporarily unavailable")
+	}
+	if s.helper != nil && s.helperSerial == s.serial {
+		return s.helper, nil
+	}
+	s.closeHelper()
+	helperCtx := ctx
+	if s.cfg.A11yAutoInstall {
+		// Installing/enabling is a one-time setup action and can take longer
+		// than a single snapshot's 5s budget. Do not let the snapshot context
+		// cancel a half-finished install or the forward/dial that follows it.
+		helperCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		if err := helper.Ensure(helperCtx, s.adb.WithSerial(s.serial), s.cfg.A11yAPKPath); err != nil {
+			s.helperFailed(err)
+			return nil, err
+		}
+	}
+	hostPort := fmt.Sprintf("tcp:%d", s.cfg.A11yPort)
+	// The forward is host-global; remove a stale mapping before binding the
+	// current device.
+	_, _ = s.adb.WithSerial("").Run(helperCtx, "forward", "--remove", hostPort)
+	if _, err := s.adb.WithSerial(s.serial).Run(helperCtx, "forward", hostPort, hostPort); err != nil {
+		s.helperFailed(err)
+		return nil, err
+	}
+	var client *helper.Client
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		client, lastErr = helper.Dial(helperCtx, fmt.Sprintf("127.0.0.1:%d", s.cfg.A11yPort), 2*time.Second)
+		if lastErr == nil {
+			break
+		}
+		select {
+		case <-helperCtx.Done():
+			return nil, helperCtx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	if lastErr != nil {
+		s.helperFailed(lastErr)
+		return nil, lastErr
+	}
+	s.helper = client
+	s.helperSerial = s.serial
+	s.helperFailures = 0
+	return client, nil
+}
+
+func (s *Session) helperFailed(err error) {
+	s.closeHelper()
+	s.helperFailures++
+	backoff := 5 * time.Second
+	switch {
+	case s.helperFailures >= 4:
+		backoff = 5 * time.Minute
+	case s.helperFailures >= 2:
+		backoff = 30 * time.Second
+	}
+	s.helperUnavailableUntil = time.Now().Add(backoff)
+}
+
+// Close releases the optional helper connection and removes its adb forward.
+func (s *Session) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeHelper()
+	if s.cfg.A11yPort > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = s.adb.WithSerial("").Run(ctx, "forward", "--remove", fmt.Sprintf("tcp:%d", s.cfg.A11yPort))
+	}
+}
+
+// verifyEmulatorSerial checks that the device is an emulator and is online.
+// It uses the device list first and falls back to ro.kernel.qemu, which is the
+// only reliable signal for emulators whose adb model string is not descriptive.
+func (s *Session) verifyEmulatorSerial(ctx context.Context, serial string) error {
+	return verifyEmulatorSerialWith(ctx, s.adb, serial)
+}
+
+func verifyEmulatorSerialWith(ctx context.Context, client *adb.Client, serial string) error {
+	devices, err := client.WithSerial("").Devices(ctx)
+	if err != nil {
+		return err
+	}
+	for _, device := range devices {
+		if device.Serial != serial {
+			continue
+		}
+		if device.State != "device" {
+			return fmt.Errorf("DEVICE_NOT_READY: %s is %s", serial, device.State)
+		}
+		if device.Emulator {
+			return nil
+		}
+		qemu, qemuErr := client.WithSerial(serial).GetProp(ctx, "ro.kernel.qemu")
+		if qemuErr == nil && strings.TrimSpace(qemu) == "1" {
+			return nil
+		}
+		return fmt.Errorf("DEVICE_NOT_SUPPORTED: v1 only supports Android emulators; %s looks like a real device", serial)
+	}
+	return fmt.Errorf("NO_DEVICE: serial %s not found", serial)
+}
+
+func (s *Session) ensureSerial(ctx context.Context) error {
+	if s.serial != "" {
+		// Re-verify periodically so a disconnected/replaced device cannot keep
+		// using a stale serial forever. The check is cheap (adb devices) and is
+		// skipped on the tap hot path inside the TTL.
+		if s.serialVerified && time.Since(s.serialVerifiedAt) < 5*time.Second {
+			return nil
+		}
+		if err := s.verifyEmulatorSerial(ctx, s.serial); err != nil {
+			s.serialVerified = false
+			s.resetUI()
+			return err
+		}
+		s.serialVerified = true
+		s.serialVerifiedAt = time.Now()
+		return nil
+	}
+	devices, err := s.listDevices(ctx, true)
+	if err != nil {
+		return err
+	}
+	for _, device := range devices {
+		if device.State == "device" && device.Emulator {
+			s.serial = device.Serial
+			s.adb = s.adb.WithSerial(device.Serial)
+			s.serialVerified = true
+			s.serialVerifiedAt = time.Now()
+			return nil
+		}
+	}
+	return fmt.Errorf("NO_DEVICE: no online Android emulator found")
+}
+
+func (s *Session) client() (*adb.Client, error) {
+	if err := s.ensureSerial(context.Background()); err != nil {
+		return nil, err
+	}
+	return s.adb.WithSerial(s.serial), nil
+}
+
+func (s *Session) listDevices(ctx context.Context, force bool) ([]adb.Device, error) {
+	if !force && time.Since(s.devicesCached) < time.Second && s.devices != nil {
+		return s.devices, nil
+	}
+	devices, err := s.adb.WithSerial("").Devices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if devices == nil {
+		devices = []adb.Device{}
+	}
+	s.devices = devices
+	s.devicesCached = time.Now()
+	return devices, nil
+}
+
+func (s *Session) ListDevices(ctx context.Context) ([]adb.Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listDevices(ctx, true)
+}
+
+func (s *Session) Select(ctx context.Context, serial string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	devices, err := s.listDevices(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, device := range devices {
+		if device.Serial == serial {
+			if device.State != "device" {
+				return nil, fmt.Errorf("DEVICE_NOT_READY: %s is %s", serial, device.State)
+			}
+			if !device.Emulator {
+				return nil, fmt.Errorf("DEVICE_NOT_SUPPORTED: %s is not an Android emulator", serial)
+			}
+			s.serial = serial
+			s.adb = s.adb.WithSerial(serial)
+			s.serialVerified = true
+			s.serialVerifiedAt = time.Now()
+			s.resetUI()
+			s.screenReady = false
+			return map[string]any{
+				"serial": serial,
+				"state":  device.State,
+				"model":  device.Model,
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("NO_DEVICE: serial %s not found", serial)
+}
+
+func (s *Session) Connect(ctx context.Context, address string, timeout time.Duration) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
+		return nil, fmt.Errorf("PERMISSION_DENIED: v1 device.connect only allows loopback emulator addresses")
+	}
+	if err := s.adb.WithSerial("").Connect(ctx, address, timeout); err != nil {
+		return nil, err
+	}
+	if err := s.verifyEmulatorSerial(ctx, address); err != nil {
+		_, _ = s.adb.WithSerial("").Run(ctx, "disconnect", address)
+		return nil, err
+	}
+	s.serial = address
+	s.adb = s.adb.WithSerial(address)
+	s.serialVerified = true
+	s.serialVerifiedAt = time.Now()
+	s.resetUI()
+	return map[string]any{"serial": address, "connected": true}, nil
+}
+
+func (s *Session) AutoConnect(ctx context.Context) (map[string]any, error) {
+	s.mu.Lock()
+	adbClient := s.adb.WithSerial("")
+	s.mu.Unlock()
+	existing, _ := adbClient.Devices(ctx)
+	for _, device := range existing {
+		if device.State == "device" && device.Emulator {
+			s.mu.Lock()
+			s.serial = device.Serial
+			s.adb = adbClient.WithSerial(device.Serial)
+			s.serialVerified = true
+			s.serialVerifiedAt = time.Now()
+			s.resetUI()
+			s.mu.Unlock()
+			return map[string]any{
+				"serial":    device.Serial,
+				"connected": true,
+				"reused":    true,
+			}, nil
+		}
+	}
+	candidates := []string{
+		"127.0.0.1:5554",
+		"127.0.0.1:16384",
+		"127.0.0.1:7555",
+		"127.0.0.1:5555",
+		"127.0.0.1:62001",
+		"127.0.0.1:6555",
+		"127.0.0.1:21503",
+	}
+	var attempted []string
+	for _, address := range candidates {
+		conn, err := net.DialTimeout("tcp", address, 250*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		_ = conn.Close()
+		attempted = append(attempted, address)
+		if err := adbClient.Connect(ctx, address, 5*time.Second); err != nil {
+			continue
+		}
+		if err := verifyEmulatorSerialWith(ctx, adbClient, address); err != nil {
+			_, _ = adbClient.Run(ctx, "disconnect", address)
+			continue
+		}
+		s.mu.Lock()
+		s.serial = address
+		s.adb = adbClient.WithSerial(address)
+		s.serialVerified = true
+		s.serialVerifiedAt = time.Now()
+		s.resetUI()
+		s.mu.Unlock()
+		return map[string]any{
+			"serial":    address,
+			"connected": true,
+			"attempted": attempted,
+		}, nil
+	}
+	return nil, fmt.Errorf("NO_DEVICE: no running emulator found on common ADB ports; tried %s", strings.Join(attempted, ", "))
+}
+
+func (s *Session) Disconnect(ctx context.Context, serial string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if serial == "" {
+		serial = s.serial
+	}
+	if serial == "" {
+		return nil, fmt.Errorf("NO_DEVICE: no device selected")
+	}
+	output, err := s.adb.WithSerial("").Run(ctx, "disconnect", serial)
+	if err != nil {
+		return nil, err
+	}
+	if s.serial == serial {
+		s.serial = ""
+		s.serialVerified = false
+		s.serialVerifiedAt = time.Time{}
+		s.adb = s.adb.WithSerial("")
+		s.resetUI()
+	}
+	return map[string]any{"serial": serial, "output": strings.TrimSpace(output)}, nil
+}
+
+func (s *Session) ScreenInfo(ctx context.Context) (ScreenInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return ScreenInfo{}, err
+	}
+	return s.screenInfo(ctx)
+}
+
+func (s *Session) screenInfo(ctx context.Context) (ScreenInfo, error) {
+	if s.screenReady {
+		return s.screen, nil
+	}
+	client, err := s.client()
+	if err != nil {
+		return ScreenInfo{}, err
+	}
+	width, height, err := client.ScreenSize(ctx)
+	if err != nil {
+		return ScreenInfo{}, err
+	}
+	density, _ := client.Density(ctx)
+	s.screen = ScreenInfo{Width: width, Height: height, Density: density}
+	s.screenReady = true
+	return s.screen, nil
+}
+
+func (s *Session) DeviceInfo(ctx context.Context) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	screen, err := s.screenInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	props := map[string]string{}
+	for _, name := range []string{
+		"ro.product.model", "ro.product.brand", "ro.build.version.release",
+		"ro.build.version.sdk", "ro.kernel.qemu", "ro.product.cpu.abi",
+	} {
+		if value, err := client.GetProp(ctx, name); err == nil {
+			props[name] = value
+		}
+	}
+	return map[string]any{
+		"serial": s.serial,
+		"screen": screen,
+		"props":  props,
+	}, nil
+}
+
+func (s *Session) Snapshot(ctx context.Context, maxElements int, includeInvisible bool) (*SnapshotResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked(ctx, maxElements, includeInvisible)
+}
+
+func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeInvisible bool) (*SnapshotResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
+	defer cancel()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	source := "uiautomator"
+	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
+		if xml, dumpErr := clientHelper.Dump(ctx); dumpErr == nil {
+			data = xml
+			source = "a11y"
+			s.lastTreeSource = "a11y"
+		} else {
+			s.helperFailed(dumpErr)
+		}
+	}
+	if data == nil {
+		if time.Now().Before(s.uiTreeUnavailableUntil) {
+			s.dirty = true
+			return nil, fmt.Errorf("UI_HIERARCHY_UNAVAILABLE: uiautomator is unavailable on this device; using screenshot fallback")
+		}
+		var dumpErr error
+		data, dumpErr = client.UIHierarchy(ctx)
+		if dumpErr != nil {
+			// A failed dump means we no longer know what is on screen. Do not let
+			// an old snapshot stay tappable.
+			s.dirty = true
+			if isUITreeMissing(dumpErr) {
+				s.uiautomatorAvailable = false
+				// MuMu and similar emulators do not ship uiautomator. Avoid paying
+				// two failed adb calls on every snapshot; retry after a short TTL.
+				s.uiTreeUnavailableUntil = time.Now().Add(30 * time.Second)
+			}
+			return nil, dumpErr
+		}
+		s.uiTreeUnavailableUntil = time.Time{}
+		s.uiautomatorAvailable = true
+		s.lastTreeSource = "uiautomator"
+	}
+	if maxElements <= 0 {
+		maxElements = s.cfg.MaxElements
+	}
+	screen, err := s.screenInfo(ctx)
+	if err != nil {
+		s.dirty = true
+		return nil, err
+	}
+	nextGeneration := s.generation + 1
+	snapshot, err := ui.Parse(data, nextGeneration, maxElements, includeInvisible)
+	if err != nil {
+		s.dirty = true
+		return nil, err
+	}
+	// Commit only after parse and screen lookup succeed; a failed snapshot must
+	// not advertise a new generation while the old element map remains live.
+	s.generation = snapshot.Generation
+	s.snapshot = snapshot
+	s.snapshotAt = time.Now()
+	s.elements = make(map[string]ui.Element, len(snapshot.Elements))
+	for _, element := range snapshot.Elements {
+		s.elements[element.Ref] = element
+	}
+	s.dirty = false
+	return &SnapshotResult{
+		Generation: snapshot.Generation,
+		Screen:     screen,
+		Elements:   snapshot.Elements,
+		Truncated:  snapshot.Truncated,
+		Stale:      false,
+		Source:     source,
+	}, nil
+}
+
+func (s *Session) Tap(ctx context.Context, ref string, generation, x, y int) (*TapResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, tapTimeout)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tapLocked(ctx, ref, generation, x, y, true)
+}
+
+func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y int, invalidate bool) (*TapResult, error) {
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	if ref != "" {
+		if s.snapshot == nil || s.dirty {
+			return nil, fmt.Errorf("STALE_REF: UI changed; call ui.snapshot again")
+		}
+		if generation == 0 {
+			return nil, fmt.Errorf("INVALID_ARGUMENT: generation is required when tapping by ref")
+		}
+		if generation != s.generation {
+			return nil, fmt.Errorf("STALE_REF: generation %d is not current generation %d", generation, s.generation)
+		}
+		if s.snapshotAt.IsZero() || time.Since(s.snapshotAt) > snapshotTTL {
+			return nil, fmt.Errorf("STALE_REF: snapshot is older than %s; call ui.snapshot again", snapshotTTL)
+		}
+		element, ok := s.elements[ref]
+		if !ok {
+			return nil, fmt.Errorf("ELEMENT_NOT_FOUND: ref %s", ref)
+		}
+		x, y = element.Center()
+	}
+	if x < 0 || y < 0 {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: tap coordinates must be non-negative")
+	}
+	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
+		if tapErr := clientHelper.Tap(ctx, x, y); tapErr == nil {
+			if invalidate {
+				s.dirty = true
+			}
+			return &TapResult{
+				Serial: s.serial, Ref: ref, X: x, Y: y,
+				Generation: s.generation, Stale: invalidate,
+			}, nil
+		} else {
+			s.helperFailed(tapErr)
+		}
+	}
+	if _, err := client.Shell(ctx, "input", "tap", strconv.Itoa(x), strconv.Itoa(y)); err != nil {
+		// The tap may have reached the device before the adb call failed.
+		s.dirty = true
+		return nil, err
+	}
+	if invalidate {
+		s.dirty = true
+	}
+	return &TapResult{
+		Serial:     s.serial,
+		Ref:        ref,
+		X:          x,
+		Y:          y,
+		Generation: s.generation,
+		Stale:      invalidate,
+	}, nil
+}
+
+func (s *Session) Type(ctx context.Context, text string, clear bool) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, typeTimeout)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.typeLocked(ctx, text, clear)
+}
+
+func (s *Session) typeLocked(ctx context.Context, text string, clear bool) (map[string]any, error) {
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	if text == "" && !clear {
+		return map[string]any{"typed": 0, "serial": s.serial}, nil
+	}
+	if !utf8.ValidString(text) {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: text is not valid UTF-8")
+	}
+	if len(text) > 1024 {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: text exceeds 1024 characters")
+	}
+	if strings.Contains(text, "%s") {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: literal %%s is reserved by Android input text; use a helper for this text")
+	}
+	for _, char := range text {
+		if char < 32 || char > 126 {
+			if char > 127 {
+				return nil, fmt.Errorf("UNSUPPORTED_UNICODE: v1 only supports printable ASCII input; use an optional helper for Unicode")
+			}
+			return nil, fmt.Errorf("INVALID_ARGUMENT: control character %q is not allowed in text", char)
+		}
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	// Mark stale before mutating: if clear/text fails halfway, old refs must not
+	// remain tappable against a partially edited screen.
+	s.dirty = true
+	if clear {
+		// The accessibility helper can replace a focused field atomically and
+		// does not need the DEL-count guesswork. Fall back to adb input if the
+		// helper is absent or no editable node is focused.
+		if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
+			if setErr := clientHelper.SetText(ctx, text); setErr == nil {
+				return map[string]any{"serial": s.serial, "typed": len(text), "generation": s.generation, "stale": true}, nil
+			}
+			// No focused editable node is a normal fallback case; do not mark
+			// the helper connection itself as broken.
+		}
+	}
+	if clear {
+		if err := clearFocusedText(ctx, client, len(text)+32); err != nil {
+			return nil, err
+		}
+	}
+	if text != "" {
+		encoded := strings.ReplaceAll(text, " ", "%s")
+		// adb shell joins argv into a device-side shell command. Quote the text
+		// so shells do not reparse %, quotes, globs or separators.
+		if _, err := client.Shell(ctx, "input", "text", shellQuote(encoded)); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{"serial": s.serial, "typed": len(text), "generation": s.generation, "stale": true}, nil
+}
+
+func clearFocusedText(ctx context.Context, client *adb.Client, fallback int) error {
+	// Android 13+ supports keycombination; select all and delete is the only
+	// way to reliably clear a field without knowing its current length.
+	if _, err := client.Shell(ctx, "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A"); err == nil {
+		if _, err := client.Shell(ctx, "input", "keyevent", "KEYCODE_DEL"); err == nil {
+			return nil
+		}
+	}
+	if fallback < 1 {
+		fallback = 1
+	}
+	if fallback > 512 {
+		fallback = 512
+	}
+	// Batch keycodes into one adb call per chunk instead of one process per key.
+	for remaining := fallback; remaining > 0; {
+		n := remaining
+		if n > 128 {
+			n = 128
+		}
+		args := []string{"input", "keyevent"}
+		for i := 0; i < n; i++ {
+			args = append(args, "67")
+		}
+		if _, err := client.Shell(ctx, args...); err != nil {
+			return err
+		}
+		remaining -= n
+	}
+	return nil
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func (s *Session) Key(ctx context.Context, key string) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	if !validKey(key) {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: key must be a KEYCODE_* value")
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	s.dirty = true
+	if _, err := client.Shell(ctx, "input", "keyevent", key); err != nil {
+		return nil, err
+	}
+	return map[string]any{"serial": s.serial, "key": key, "stale": true}, nil
+}
+
+func (s *Session) Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, swipeTimeout)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	if durationMS <= 0 {
+		durationMS = 300
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
+		if swipeErr := clientHelper.Swipe(ctx, x1, y1, x2, y2, durationMS); swipeErr == nil {
+			s.dirty = true
+			return map[string]any{"serial": s.serial, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stale": true}, nil
+		} else {
+			s.helperFailed(swipeErr)
+		}
+	}
+	s.dirty = true
+	if _, err := client.Shell(ctx, "input", "swipe",
+		strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2),
+		strconv.Itoa(durationMS)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"serial": s.serial, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stale": true}, nil
+}
+
+func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[string]any, error) {
+	if ms > maxWaitMS {
+		ms = maxWaitMS
+	}
+	if ms > 0 {
+		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if foreground == "" {
+		return map[string]any{"waited_ms": ms}, nil
+	}
+	s.mu.Lock()
+	if err := s.ensureSerial(ctx); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		current, err := client.ForegroundPackage(ctx)
+		if err == nil && current == foreground {
+			return map[string]any{"waited_ms": ms, "foreground": foreground}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil, fmt.Errorf("TIMEOUT: foreground package did not become %s", foreground)
+}
+
+func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	if len(steps) > 50 {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: batch supports at most 50 steps")
+	}
+	output := &BatchOutput{Results: make([]BatchResult, 0, len(steps))}
+	// Seed from the pre-batch state. A wait-only or failed batch must not clear
+	// a dirty flag set by an earlier tap/type/swipe.
+	mutatedSinceSnapshot := s.dirty
+	for index, step := range steps {
+		if err := ctx.Err(); err != nil {
+			output.Results = append(output.Results, BatchResult{
+				Index: index, Action: step.Action, Error: "CANCELLED: " + err.Error(),
+			})
+			output.StoppedAt = index
+			break
+		}
+		result := BatchResult{Index: index, Action: step.Action}
+		switch step.Action {
+		case "snapshot":
+			snapshot, err := s.snapshotLocked(ctx, step.MaxElements, step.IncludeInvisible)
+			if err != nil {
+				result.Error = err.Error()
+				// snapshotLocked marks the session dirty on failure; keep the
+				// batch-local flag in sync so the final assignment cannot clear it.
+				mutatedSinceSnapshot = true
+			} else {
+				result.OK = true
+				result.Snapshot = snapshot
+				output.Snapshot = snapshot
+				mutatedSinceSnapshot = false
+			}
+		case "tap":
+			if step.Ref != "" {
+				if mutatedSinceSnapshot {
+					result.Error = "STALE_REF: a mutating step happened after the last snapshot"
+					break
+				}
+				if step.X != nil || step.Y != nil {
+					result.Error = "INVALID_ARGUMENT: pass ref or x/y, not both"
+					break
+				}
+			} else {
+				if step.X == nil || step.Y == nil {
+					result.Error = "INVALID_ARGUMENT: x and y are required for coordinate taps"
+					break
+				}
+			}
+			x, y := 0, 0
+			if step.X != nil {
+				x = *step.X
+			}
+			if step.Y != nil {
+				y = *step.Y
+			}
+			tap, err := s.tapLocked(ctx, step.Ref, step.Generation, x, y, false)
+			if err != nil {
+				result.Error = err.Error()
+				// A failed tap may still have reached the device. Keep refs
+				// invalid unless the failure was a pure validation error.
+				if !strings.HasPrefix(err.Error(), "STALE_REF") && !strings.HasPrefix(err.Error(), "INVALID_ARGUMENT") {
+					mutatedSinceSnapshot = true
+				}
+			} else {
+				result.OK = true
+				result.Tap = tap
+				mutatedSinceSnapshot = true
+			}
+		case "type":
+			_, err := s.typeLocked(ctx, step.Text, step.Clear)
+			result.OK = err == nil
+			if err != nil {
+				result.Error = err.Error()
+				// typeLocked marks dirty before sending clear/text; a partial
+				// failure must leave the old refs invalid.
+				mutatedSinceSnapshot = true
+			} else {
+				mutatedSinceSnapshot = true
+			}
+		case "key":
+			client, err := s.client()
+			if err != nil {
+				result.Error = err.Error()
+			} else if !validKey(step.Key) {
+				result.Error = "INVALID_ARGUMENT: key must be a KEYCODE_* value"
+			} else if _, err := client.Shell(ctx, "input", "keyevent", step.Key); err != nil {
+				result.Error = err.Error()
+				mutatedSinceSnapshot = true
+			} else {
+				result.OK = true
+				mutatedSinceSnapshot = true
+			}
+		case "swipe":
+			if step.X1 == nil || step.Y1 == nil || step.X2 == nil || step.Y2 == nil {
+				result.Error = "INVALID_ARGUMENT: x1, y1, x2 and y2 are required"
+				break
+			}
+			client, err := s.client()
+			if err != nil {
+				result.Error = err.Error()
+			} else {
+				duration := step.DurationMS
+				if duration <= 0 {
+					duration = 300
+				}
+				if _, err := client.Shell(ctx, "input", "swipe",
+					strconv.Itoa(*step.X1), strconv.Itoa(*step.Y1),
+					strconv.Itoa(*step.X2), strconv.Itoa(*step.Y2),
+					strconv.Itoa(duration)); err != nil {
+					result.Error = err.Error()
+					mutatedSinceSnapshot = true
+				} else {
+					result.OK = true
+					mutatedSinceSnapshot = true
+				}
+			}
+		case "wait":
+			client, err := s.client()
+			if err != nil {
+				result.Error = err.Error()
+			} else if step.Foreground == "" {
+				ms := step.MS
+				if ms > maxWaitMS {
+					ms = maxWaitMS
+				}
+				if ms > 0 {
+					timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						result.Error = "CANCELLED: " + ctx.Err().Error()
+					case <-timer.C:
+						result.OK = true
+					}
+				} else {
+					result.OK = true
+				}
+			} else {
+				deadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(deadline) {
+					current, ferr := client.ForegroundPackage(ctx)
+					if ferr == nil && current == step.Foreground {
+						result.OK = true
+						break
+					}
+					select {
+					case <-ctx.Done():
+						result.Error = "CANCELLED: " + ctx.Err().Error()
+						output.Results = append(output.Results, result)
+						output.StoppedAt = index
+						output.Completed = false
+						s.dirty = mutatedSinceSnapshot
+						output.Generation = s.generation
+						output.Stale = s.dirty
+						return output, nil
+					case <-time.After(200 * time.Millisecond):
+					}
+				}
+				if !result.OK {
+					result.Error = fmt.Sprintf("TIMEOUT: foreground package did not become %s", step.Foreground)
+				}
+			}
+		default:
+			result.Error = fmt.Sprintf("UNSUPPORTED: batch action %q", step.Action)
+		}
+		output.Results = append(output.Results, result)
+		if result.Error != "" {
+			output.StoppedAt = index
+			break
+		}
+	}
+	output.Completed = len(output.Results) == len(steps)
+	for _, result := range output.Results {
+		if result.Error != "" {
+			output.Completed = false
+			break
+		}
+	}
+	s.dirty = mutatedSinceSnapshot
+	output.Generation = s.generation
+	output.Stale = s.dirty
+	return output, nil
+}
+
+func (s *Session) Capture(ctx context.Context) (*CaptureResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, captureTimeout)
+	defer cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	data, err := client.ExecOut(ctx, "screencap", "-p")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(s.cfg.ScreenshotDir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(s.cfg.ScreenshotDir, fmt.Sprintf("screen-%s.png", time.Now().Format("20060102-150405.000")))
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return nil, err
+	}
+	screen, _ := s.screenInfo(ctx)
+	return &CaptureResult{
+		Path:       path,
+		MIME:       "image/png",
+		Bytes:      len(data),
+		Data:       data,
+		Serial:     s.serial,
+		Screen:     screen,
+		Generation: s.generation,
+		Stale:      s.dirty,
+	}, nil
+}
+
+func (s *Session) LogTail(ctx context.Context, lines int, tag, contains string, crash bool) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	if lines <= 0 {
+		lines = 200
+	}
+	if lines > 2000 {
+		lines = 2000
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"logcat", "-d", "-t", strconv.Itoa(lines)}
+	if crash {
+		args = []string{"logcat", "-b", "crash", "-d", "-t", strconv.Itoa(lines)}
+	}
+	output, err := client.Shell(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	const maxLogBytes = 64 * 1024
+	byteTruncated := false
+	if len(output) > maxLogBytes {
+		output = output[:maxLogBytes]
+		if cut := strings.LastIndexByte(output, '\n'); cut >= 0 {
+			output = output[:cut]
+		}
+		byteTruncated = true
+	}
+	var rawLines []string
+	if trimmed := strings.TrimRight(output, "\n"); trimmed != "" {
+		rawLines = strings.Split(trimmed, "\n")
+	}
+	filtered := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if tag != "" && !strings.Contains(line, tag) {
+			continue
+		}
+		if contains != "" && !strings.Contains(line, contains) {
+			continue
+		}
+		filtered = append(filtered, line)
+	}
+	return map[string]any{
+		"serial":    s.serial,
+		"crash":     crash,
+		"lines":     filtered,
+		"count":     len(filtered),
+		"truncated": byteTruncated || len(rawLines) >= lines,
+	}, nil
+}
+
+func (s *Session) ListApps(ctx context.Context, includeSystem bool) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"pm", "list", "packages"}
+	if !includeSystem {
+		args = append(args, "-3")
+	}
+	output, err := client.Shell(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var packages []string
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "package:") {
+			packages = append(packages, strings.TrimPrefix(line, "package:"))
+		}
+	}
+	return map[string]any{"serial": s.serial, "packages": packages, "count": len(packages)}, nil
+}
+
+func (s *Session) AppInfo(ctx context.Context, packageName string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if packageName == "" {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: package is required")
+	}
+	if !validPackage(packageName) {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: invalid package name")
+	}
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	output, err := client.Shell(ctx, "dumpsys", "package", packageName)
+	if err != nil {
+		return nil, err
+	}
+	info := map[string]any{"serial": s.serial, "package": packageName}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		for _, key := range []string{"versionName=", "versionCode=", "codePath=", "resourcePath="} {
+			if strings.HasPrefix(line, key) {
+				info[strings.TrimSuffix(key, "=")] = strings.TrimSpace(strings.TrimPrefix(line, key))
+			}
+		}
+	}
+	if len(info) == 2 {
+		info["raw"] = truncateText(output, 8000)
+	}
+	return info, nil
+}
+
+func (s *Session) Install(ctx context.Context, apkPath string) (map[string]any, error) {
+	s.mu.Lock()
+	if !s.cfg.AllowInstall {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("PERMISSION_DENIED: app.install is disabled; start aam-mcp with --allow-install")
+	}
+	if err := s.ensureSerial(ctx); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	info, err := os.Stat(apkPath)
+	if err != nil || info.IsDir() {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("INVALID_ARGUMENT: APK not found: %s", apkPath)
+	}
+	client, err := s.client()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	serial := s.serial
+	s.mu.Unlock()
+	// Install can take minutes; do not hold the session lock across it.
+	output, err := client.WithTimeout(installTimeout).Run(ctx, "install", "-r", apkPath)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"serial": serial, "apk": apkPath, "output": strings.TrimSpace(output)}, nil
+}
+
+func (s *Session) LaunchApp(ctx context.Context, packageName string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validPackage(packageName) {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: invalid package name")
+	}
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	component, resolveErr := client.ResolveLauncher(ctx, packageName)
+	if resolveErr == nil && component != "" {
+		if !validComponent(component) {
+			return nil, fmt.Errorf("APP_LAUNCH_FAILED: resolve-activity returned unsafe component %q", component)
+		}
+		output, startErr := client.Shell(ctx, "am", "start", "-n", shellQuote(component))
+		if startErr == nil {
+			s.dirty = true
+			return map[string]any{
+				"serial":    s.serial,
+				"package":   packageName,
+				"component": component,
+				"output":    strings.TrimSpace(output),
+			}, nil
+		}
+	}
+	output, err := client.Shell(ctx, "monkey", "-p", packageName,
+		"-c", "android.intent.category.LAUNCHER", "1")
+	if err != nil {
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		return nil, err
+	}
+	if strings.Contains(output, "No activities found") {
+		return nil, fmt.Errorf("APP_LAUNCH_FAILED: no launcher activity for %s", packageName)
+	}
+	s.dirty = true
+	return map[string]any{"serial": s.serial, "package": packageName, "output": strings.TrimSpace(output)}, nil
+}
+
+func (s *Session) StopApp(ctx context.Context, packageName string) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validPackage(packageName) {
+		return nil, fmt.Errorf("INVALID_ARGUMENT: invalid package name")
+	}
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := client.Shell(ctx, "am", "force-stop", packageName); err != nil {
+		return nil, err
+	}
+	s.dirty = true
+	return map[string]any{"serial": s.serial, "package": packageName, "stopped": true}, nil
+}
+
+func (s *Session) Foreground(ctx context.Context) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSerial(ctx); err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	packageName, err := client.ForegroundPackage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"serial": s.serial, "package": packageName}, nil
+}
+
+func (s *Session) uiBackends() []string {
+	backends := make([]string, 0, 3)
+	if s.cfg.A11yPort > 0 {
+		backends = append(backends, "a11y")
+	}
+	if s.uiautomatorAvailable {
+		backends = append(backends, "uiautomator")
+	}
+	return append(backends, "screenshot")
+}
+
+func (s *Session) preferredBackend() string {
+	if s.helper != nil {
+		return "a11y"
+	}
+	if s.uiautomatorAvailable {
+		return "uiautomator"
+	}
+	return "screenshot"
+}
+
+func (s *Session) Status(ctx context.Context) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	version, versionErr := s.adb.WithSerial("").Version(ctx)
+	devices, devicesErr := s.listDevices(ctx, false)
+	status := map[string]any{
+		"adb_path":              s.cfg.ADBPath,
+		"adb_version":           version,
+		"serial":                s.serial,
+		"device_verified":       s.serialVerified,
+		"ui_tree":               time.Now().After(s.uiTreeUnavailableUntil),
+		"a11y_port":             s.cfg.A11yPort,
+		"a11y_configured":       s.cfg.A11yPort > 0,
+		"a11y_connected":        s.helper != nil,
+		"a11y_auto_install":     s.cfg.A11yAutoInstall,
+		"ui_backends":           s.uiBackends(),
+		"preferred_backend":     s.preferredBackend(),
+		"last_tree_source":      s.lastTreeSource,
+		"uiautomator_available": s.uiautomatorAvailable,
+		"generation":            s.generation,
+		"stale":                 s.dirty,
+		"devices":               devices,
+	}
+	if versionErr != nil {
+		status["adb_error"] = versionErr.Error()
+	}
+	if devicesErr != nil {
+		status["devices_error"] = devicesErr.Error()
+	}
+	return status, nil
+}
+
+func (s *Session) Reset() (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resetUI()
+	return map[string]any{"generation": s.generation, "stale": s.dirty}, nil
+}
+
+func truncateText(value string, max int) string {
+	if max <= 0 || len(value) <= max {
+		return value
+	}
+	return value[:max] + "\n...[truncated]"
+}
+
+var (
+	keyPattern       = regexp.MustCompile(`^KEYCODE_[A-Z0-9_]+$`)
+	packagePattern   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)
+	componentPattern = regexp.MustCompile(`^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$`)
+)
+
+func validKey(key string) bool {
+	return keyPattern.MatchString(key)
+}
+
+func validPackage(name string) bool {
+	return packagePattern.MatchString(name)
+}
+
+func validComponent(component string) bool {
+	return componentPattern.MatchString(component)
+}
+
+func isUITreeMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	if !strings.Contains(message, "uiautomator") {
+		return false
+	}
+	return strings.Contains(message, "not found") ||
+		strings.Contains(message, "inaccessible") ||
+		strings.Contains(message, "unknown command") ||
+		strings.Contains(message, "no such file")
+}

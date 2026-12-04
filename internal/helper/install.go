@@ -1,0 +1,172 @@
+package helper
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/adb"
+)
+
+const (
+	Package = "com.aam.helper"
+	Service = "com.aam.helper/com.aam.helper.AamAccessibilityService"
+)
+
+func Installed(ctx context.Context, client *adb.Client) (bool, error) {
+	output, err := client.Shell(ctx, "pm", "list", "packages", Package)
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(output, "package:"+Package), nil
+}
+
+func Enabled(ctx context.Context, client *adb.Client) (bool, error) {
+	output, err := client.Shell(ctx, "settings", "get", "secure", "enabled_accessibility_services")
+	if err != nil {
+		return false, err
+	}
+	return serviceListContains(output, Service), nil
+}
+
+func Bound(ctx context.Context, client *adb.Client) (bool, error) {
+	output, err := client.Shell(ctx, "dumpsys", "accessibility")
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(output, "Service[label=AAM Helper"), nil
+}
+
+func Install(ctx context.Context, client *adb.Client, apkPath string) error {
+	if apkPath == "" {
+		return fmt.Errorf("helper APK path is empty")
+	}
+	if info, err := os.Stat(apkPath); err != nil || info.IsDir() {
+		return fmt.Errorf("helper APK not found: %s", apkPath)
+	}
+	output, err := client.WithTimeout(120*time.Second).Run(ctx, "install", "-r", apkPath)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(output, "Failure") {
+		return fmt.Errorf("helper install failed: %s", strings.TrimSpace(output))
+	}
+	return nil
+}
+
+func Enable(ctx context.Context, client *adb.Client) error {
+	output, err := client.Shell(ctx, "settings", "get", "secure", "enabled_accessibility_services")
+	if err != nil {
+		return err
+	}
+	next := addService(output, Service)
+	if _, err := client.Shell(ctx, "settings", "put", "secure", "enabled_accessibility_services", next); err != nil {
+		return err
+	}
+	if _, err := client.Shell(ctx, "settings", "put", "secure", "accessibility_enabled", "1"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func Disable(ctx context.Context, client *adb.Client) error {
+	output, err := client.Shell(ctx, "settings", "get", "secure", "enabled_accessibility_services")
+	if err != nil {
+		return err
+	}
+	next := removeService(output, Service)
+	if _, err := client.Shell(ctx, "settings", "put", "secure", "enabled_accessibility_services", next); err != nil {
+		return err
+	}
+	if strings.TrimSpace(next) == "" {
+		if _, err := client.Shell(ctx, "settings", "put", "secure", "accessibility_enabled", "0"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func Uninstall(ctx context.Context, client *adb.Client) error {
+	_, err := client.Run(ctx, "uninstall", Package)
+	return err
+}
+
+// Ensure installs and enables the helper if needed. The caller must have
+// obtained explicit user consent before calling this.
+func Ensure(ctx context.Context, client *adb.Client, apkPath string) error {
+	installed, err := Installed(ctx, client)
+	if err != nil {
+		return err
+	}
+	if !installed {
+		if err := Install(ctx, client, apkPath); err != nil {
+			return err
+		}
+	}
+	enabled, err := Enabled(ctx, client)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		if err := Enable(ctx, client); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func FindAPK() (string, error) {
+	candidates := []string{}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "aam-a11y-helper.apk"))
+	}
+	candidates = append(candidates,
+		filepath.Join("bin", "aam-a11y-helper.apk"),
+		filepath.Join("tools", "a11y-helper", "aam-a11y-helper.apk"),
+	)
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("aam-a11y-helper.apk not found; build it with tools/a11y-helper/build.sh")
+}
+
+func serviceListContains(output, service string) bool {
+	for _, item := range strings.Split(strings.TrimSpace(output), ":") {
+		if strings.TrimSpace(item) == service {
+			return true
+		}
+	}
+	return false
+}
+
+func addService(output, service string) string {
+	current := strings.TrimSpace(output)
+	if current == "" || strings.EqualFold(current, "null") {
+		return service
+	}
+	if serviceListContains(current, service) {
+		return current
+	}
+	return current + ":" + service
+}
+
+func removeService(output, service string) string {
+	current := strings.TrimSpace(output)
+	if current == "" || strings.EqualFold(current, "null") {
+		return ""
+	}
+	parts := strings.Split(current, ":")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" && part != service {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, ":")
+}

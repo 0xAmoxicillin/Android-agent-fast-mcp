@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "android-agent-fast-mcp": {
+      "command": "/absolute/path/to/Android-agent-fast-mcp/bin/aam-mcp",
+      "args": [
+        "--adb",
+        "/opt/homebrew/bin/adb",
+        "--emulator",
+        "/path/to/Android/sdk/emulator/emulator",
+        "--a11y-mode",
+        "on"
+      ],
+      "env": {}
+    }
+  }
+}

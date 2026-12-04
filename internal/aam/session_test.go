@@ -1,0 +1,488 @@
+package aam
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const fakeADB = `#!/bin/sh
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    echo "R58M123456A device product:phone model:Pixel device:phone transport_id:2"
+    ;;
+  *"shell getprop sys.boot_completed"*)
+    echo "1"
+    ;;
+  *"exec-out uiautomator dump"*)
+    cat <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.Button" text="Login" bounds="[100,900][980,1020]" clickable="true" enabled="true" visible-to-user="true"/>
+  <node class="android.widget.TextView" text="Ready" bounds="[20,100][500,160]" visible-to-user="true"/>
+</hierarchy>
+XML
+    ;;
+  *"shell wm size"*)
+    echo "Physical size: 1080x2400"
+    ;;
+  *"shell wm density"*)
+    echo "Physical density: 440"
+    ;;
+  *"shell dumpsys window windows"*)
+    echo "mCurrentFocus=Window{abc u0 com.example/.MainActivity}"
+    ;;
+  *)
+    echo "ok"
+    ;;
+esac
+`
+
+func newFakeSession(t *testing.T) *Session {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	if err := os.WriteFile(path, []byte(fakeADB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return NewSession(Config{
+		ADBPath:       path,
+		Serial:        "emulator-5554",
+		ScreenshotDir: filepath.Join(dir, "screens"),
+	})
+}
+
+func TestSnapshotTapAndBatch(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Generation != 1 || len(snapshot.Elements) != 2 {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+	if snapshot.Screen.Width != 1080 || snapshot.Screen.Height != 2400 {
+		t.Fatalf("unexpected screen: %+v", snapshot.Screen)
+	}
+
+	tap, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tap.X != 540 || tap.Y != 960 {
+		t.Fatalf("unexpected tap: %+v", tap)
+	}
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err == nil {
+		t.Fatal("expected STALE_REF after a modifying action")
+	}
+
+	batch, err := session.Batch(ctx, []BatchStep{
+		{Action: "snapshot", MaxElements: 10},
+		{Action: "tap", Ref: "e1", Generation: 2},
+		{Action: "wait", MS: 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 3 || !batch.Results[0].OK || !batch.Results[1].OK {
+		t.Fatalf("unexpected batch: %+v", batch)
+	}
+}
+
+func TestBatchDoesNotReuseStaleRef(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	batch, err := session.Batch(ctx, []BatchStep{
+		{Action: "snapshot", MaxElements: 10},
+		{Action: "tap", Ref: "e1", Generation: 1},
+		{Action: "tap", Ref: "e1", Generation: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 3 {
+		t.Fatalf("unexpected batch: %+v", batch)
+	}
+	if batch.Results[1].Error != "" {
+		t.Fatalf("first tap should succeed: %+v", batch.Results[1])
+	}
+	if batch.Results[2].Error == "" {
+		t.Fatalf("second ref tap must fail after mutation: %+v", batch.Results[2])
+	}
+	if !strings.Contains(batch.Results[2].Error, "STALE_REF") {
+		t.Fatalf("expected STALE_REF, got %q", batch.Results[2].Error)
+	}
+}
+
+func TestRefTapRequiresGeneration(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Tap(ctx, "e1", 0, 0, 0); err == nil {
+		t.Fatalf("expected generation validation, snapshot=%+v", snapshot)
+	}
+}
+
+func TestRefTapRejectsExpiredSnapshot(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.snapshotAt = time.Now().Add(-time.Minute)
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err == nil || !strings.Contains(err.Error(), "older than") {
+		t.Fatalf("expected expired snapshot rejection, got %v", err)
+	}
+}
+
+func TestBatchWaitOnlyPreservesDirty(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := session.Batch(ctx, []BatchStep{{Action: "wait", MS: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !batch.Stale {
+		t.Fatalf("wait-only batch must preserve dirty state: %+v", batch)
+	}
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err == nil || !strings.Contains(err.Error(), "STALE_REF") {
+		t.Fatalf("expected STALE_REF after wait-only batch, got %v", err)
+	}
+}
+
+func TestBatchFailedStepPreservesDirty(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := session.Batch(ctx, []BatchStep{
+		{Action: "tap", Ref: "e1", Generation: snapshot.Generation},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !batch.Stale {
+		t.Fatalf("failed batch must preserve dirty state: %+v", batch)
+	}
+	if batch.Completed {
+		t.Fatalf("failed batch must not report completed: %+v", batch)
+	}
+	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err == nil || !strings.Contains(err.Error(), "STALE_REF") {
+		t.Fatalf("expected STALE_REF after failed batch, got %v", err)
+	}
+}
+
+func TestEmulatorWaitRejectsRealDevice(t *testing.T) {
+	session := newFakeSession(t)
+	_, err := session.EmulatorWait(context.Background(), "R58M123456A", "", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "DEVICE_NOT_SUPPORTED") {
+		t.Fatalf("expected DEVICE_NOT_SUPPORTED for a real device, got %v", err)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	got := shellQuote("a'b;c")
+	want := `'a'\''b;c'`
+	if got != want {
+		t.Fatalf("shellQuote = %q, want %q", got, want)
+	}
+}
+
+func TestSnapshotFailureInvalidatesOldRefs(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "snap.state")
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *"uiautomator dump"*)
+    if [ -f "$AAM_SNAP_STATE" ]; then
+      echo '<?xml version="1.0"?><hierarchy><node class="android.widget.TextView" text="broken"'
+    else
+      : > "$AAM_SNAP_STATE"
+      echo '<?xml version="1.0"?><hierarchy><node class="android.widget.TextView" text="ok" bounds="[0,0][10,10]"/></hierarchy>'
+    fi
+    ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AAM_SNAP_STATE", state)
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	ctx := context.Background()
+	first, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Snapshot(ctx, 0, false); err == nil {
+		t.Fatal("expected malformed XML to fail")
+	}
+	if _, err := session.Tap(ctx, "e1", first.Generation, 0, 0); err == nil || !strings.Contains(err.Error(), "STALE_REF") {
+		t.Fatalf("old ref must be invalid after a failed snapshot, got %v", err)
+	}
+}
+
+func TestBatchSnapshotFailurePreservesDirty(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "snap.state")
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *"uiautomator dump"*)
+    if [ -f "$AAM_SNAP_STATE" ]; then
+      echo '<?xml version="1.0"?><hierarchy><node class="android.widget.TextView" text="broken"'
+    else
+      : > "$AAM_SNAP_STATE"
+      echo '<?xml version="1.0"?><hierarchy><node class="android.widget.TextView" text="ok" bounds="[0,0][10,10]"/></hierarchy>'
+    fi
+    ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AAM_SNAP_STATE", state)
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	ctx := context.Background()
+	first, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := session.Batch(ctx, []BatchStep{{Action: "snapshot"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Stale != true {
+		t.Fatalf("failed batch snapshot must leave stale=true: %+v", batch)
+	}
+	if _, err := session.Tap(ctx, "e1", first.Generation, 0, 0); err == nil || !strings.Contains(err.Error(), "STALE_REF") {
+		t.Fatalf("old ref must be invalid after failed batch snapshot, got %v", err)
+	}
+}
+
+func TestSnapshotAndTapUseAccessibilityHelper(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		for i := 0; i < 2; i++ {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var request map[string]any
+			_ = json.Unmarshal(line, &request)
+			response := map[string]any{"ok": true}
+			if request["action"] == "dump" {
+				response["xml"] = `<?xml version="1.0"?><hierarchy><node class="android.widget.Button" text="Login" bounds="[100,900][980,1020]" clickable="true" enabled="true" visible-to-user="true"/></hierarchy>`
+			}
+			data, _ := json.Marshal(response)
+			_, _ = writer.Write(append(data, '\n'))
+			_ = writer.Flush()
+		}
+	}()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens"), A11yPort: port})
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Source != "a11y" || len(snapshot.Elements) != 1 {
+		t.Fatalf("expected helper snapshot, got %+v", snapshot)
+	}
+	tap, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tap.X != 540 || tap.Y != 960 {
+		t.Fatalf("unexpected tap: %+v", tap)
+	}
+	<-done
+}
+
+func TestScreenCacheRefreshesOnDeviceSwitch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    echo "emulator-5556 device product:test model:test device:test transport_id:2"
+    ;;
+  *"-s emulator-5554 shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"-s emulator-5556 shell wm size"*) echo "Physical size: 720x1280" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *"uiautomator dump"*)
+    echo '<?xml version="1.0"?><hierarchy><node class="android.widget.TextView" text="ok" bounds="[0,0][10,10]"/></hierarchy>'
+    ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	ctx := context.Background()
+	first, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Screen.Width != 1080 {
+		t.Fatalf("unexpected first screen: %+v", first.Screen)
+	}
+	if _, err := session.Select(ctx, "emulator-5556"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Screen.Width != 720 || second.Screen.Height != 1280 {
+		t.Fatalf("screen cache was not refreshed on device switch: %+v", second.Screen)
+	}
+}
+
+func TestLogTailByteCap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    ;;
+  *"shell logcat"*)
+    i=0
+    while [ $i -lt 2000 ]; do
+      printf '%0300d\n' "$i"
+      i=$((i+1))
+    done
+    ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	result, err := session.LogTail(context.Background(), 2000, "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, _ := result["lines"].([]string)
+	var bytes int
+	for _, line := range lines {
+		bytes += len(line)
+	}
+	if bytes > 64*1024 {
+		t.Fatalf("log output was not byte-capped: %d bytes", bytes)
+	}
+	if truncated, _ := result["truncated"].(bool); !truncated {
+		t.Fatalf("expected truncated=true, got %+v", result)
+	}
+}
+
+func TestTypeQuotesShellMetacharacters(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "args.log")
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$AAM_ARGS_LOG"
+case "$*" in
+  *"devices -l"*)
+    echo "List of devices attached"
+    echo "emulator-5554 device product:test model:test device:test transport_id:1"
+    ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AAM_ARGS_LOG", logPath)
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	if _, err := session.Type(context.Background(), "a;b'c", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `input text 'a;b'\''c'`) {
+		t.Fatalf("typed text was not shell-quoted: %s", raw)
+	}
+	if _, err := session.Type(context.Background(), "100%s", false); err == nil || !strings.Contains(err.Error(), "literal %s") {
+		t.Fatalf("expected literal %%s rejection, got %v", err)
+	}
+}
