@@ -269,7 +269,7 @@ go vet ./...
 ## 已知限制
 
 - 纯 ADB 的 UI 树受 `uiautomator` 启动 + idle wait 限制，AVD 上约 2 秒；MuMu 上安装可选 helper 后 tree 热路径约 10–50ms。
-- MuMu 连续拉起大量 App 且不清理后台时，系统负载会把 `dumpsys` / `uiautomator` 拖到 15s 超时。批量测试请每个 App 后 `app.stop`，或分批执行。
+- MuMu 连续拉起大量 App 且不清理后台时，系统负载会把 `dumpsys` / `uiautomator` 拖到 15s 超时，极端情况下 ADB 端口直接挂死。批量测试请每个 App 后 `app.stop`，或分批执行；遇到挂死可直接重启 MuMu 进程，AAM 会自动识别新的 loopback 端口。
 - 部分 Android 13+ AVD 对 sideload 无障碍服务有 restricted settings 限制；此时自动回退 `uiautomator`。
 - v1 不接真机；真机需要显式 allowlist/能力开关后再启用。
 - 竞品 mobile-mcp / iksnerd / Badger 尚未完成同机同场景 benchmark；当前只宣称自身实测数据，不宣称全面领先。
