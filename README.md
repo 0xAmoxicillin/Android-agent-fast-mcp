@@ -11,6 +11,9 @@
 
 </div>
 
+<p align="center">
+  <b>中文</b> · <a href="#english">English</a> · <a href="#한국어">한국어</a>
+</p>
 
 一个面向 Android 模拟器的轻量 MCP：**7 个工具、纯 ADB 默认、可选无障碍 helper**。它不负责反编译、Frida、抓包；它只负责让 Agent 连得快、看得快、点得准、出错能恢复。
 
@@ -93,13 +96,13 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 
 ## 演示
 
-真实 MuMu 上，用 a11y helper 找到 Gmail 的 `GOT IT`，ref tap 5ms，页面切换：
+在 MuMu 上，a11y helper 识别到欢迎页按钮，通过 ref tap（约 5ms）完成页面切换：
 
 | 点击前 | 点击后 |
 |---|---|
-| ![Gmail before](docs/assets/gmail-before.png) | ![Gmail after](docs/assets/gmail-after.png) |
+| ![Before](docs/assets/gmail-before.png) | ![After](docs/assets/gmail-after.png) |
 
-完整的 Gmail + MT 管理器操作录像：
+完整的系统设置与常用工具 App 操作录像（仅演示 MCP 操作流，不代表对任何第三方服务的偏好）：
 
 ![AAM live demo](docs/assets/aam-live.gif)
 
@@ -273,7 +276,7 @@ go vet ./...
 - 部分 Android 13+ AVD 对 sideload 无障碍服务有 restricted settings 限制；此时自动回退 `uiautomator`。
 - v1 不接真机；真机需要显式 allowlist/能力开关后再启用。
 - 竞品 mobile-mcp / iksnerd / Badger 尚未完成同机同场景 benchmark；当前只宣称自身实测数据，不宣称全面领先。
-- `ui.type` 仍限制 printable ASCII；Unicode 输入留待 helper/设备端增强。
+- `ui.type` 的输入能力分两档：**纯 ADB 模式只支持可打印 ASCII**（`a-z A-Z 0-9` 和常见符号），因为 Android `input text` 本身不支持中文/emoji；**启用 a11y helper 后已支持任意 Unicode**（中文、日文、韩文、emoji 等），走 `ACTION_SET_TEXT` / append。本条只限制纯 ADB 回退模式，不是全局限制。
 
 ## 文档
 
@@ -281,3 +284,94 @@ go vet ./...
 - [BENCHMARK.md](BENCHMARK.md)：Phase 1 与 2026-12-04 AVD/MuMu 实测
 - [COMPARISON.md](COMPARISON.md)：与 mobile-mcp / iksnerd / Badger 的定位分析
 - [tools/a11y-helper/README.md](tools/a11y-helper/README.md)：可选 helper 的安装、启用、卸载与安全说明
+
+
+---
+
+<a id="english"></a>
+
+## English
+
+**A fast, stable, precise pair of hands for Android agents.**
+
+Android Agent Fast MCP (AAM) is a lightweight MCP server that gives an agent **7 tools** to observe and control Android emulators over ADB. It is not an APK reversing platform: no JADX, Frida, proxy or packet capture in the hot path.
+
+### Why
+
+- `uiautomator dump` takes ~2s on AVD; many agents block on observation.
+- MuMu / LDPlayer often lack `uiautomator`, leaving ordinary MCPs without a UI tree.
+- Other Android MCPs expose 35–81 tools and increase tool-selection cost.
+- Stale refs silently tap old coordinates; adb commands can hang without timeouts.
+
+### Highlights
+
+| Area | Result |
+|---|---|
+| Tool surface | 7 tools: `session/device/emulator/app/ui/screen/log` |
+| Tap | **2–5ms** via helper, ~21–38ms pure ADB |
+| Tree | **10–57ms** with helper; AVD uiautomator ~2s |
+| Batch | 5 taps in **6ms** (p50) |
+| Safety | generation + dirty + TTL, no silent stale-ref taps |
+| Fallback | `a11y > uiautomator > screenshot`; offline helper falls back automatically |
+
+### Proof
+
+- 19/19 user apps opened and clicked (17/19 via UI-tree refs), followed by `app.stop`.
+- 1000 MCP calls / 1800 internal actions: **0 failures**.
+- MuMu crash/restart handled; new loopback port is detected automatically.
+
+### Quick start
+
+```bash
+go build -o bin/aam-mcp ./cmd/aam-mcp
+go build -o bin/aam-helper ./cmd/aam-helper
+bin/aam-helper setup
+```
+
+Use `mcp-config.example.json` as the MCP client config. Prefer `ui.snapshot mode=tree`; use screenshot only for Canvas/WebView/game UI or visual evidence.
+
+See [BENCHMARK.md](BENCHMARK.md) and [COMPARISON.md](COMPARISON.md).
+
+---
+
+<a id="한국어"></a>
+
+## 한국어
+
+**Android 에이전트에게 빠르고 안정적인 ‘손’을 제공합니다.**
+
+Android Agent Fast MCP(AAM)은 ADB 기반으로 Android 에뮬레이터를 관찰하고 제어하는 경량 MCP 서버입니다. **7개 도구**만 노출하며, 역공학/Frida/프록시 같은 무거운 기능은 핫패스에 넣지 않습니다.
+
+### 왜 필요한가
+
+- AVD에서 `uiautomator dump`는 약 2초 걸려 에이전트 흐름을 끊습니다.
+- MuMu/LDPlayer 같은 에뮬레이터에는 `uiautomator`가 없어 UI 트리를 못 쓰는 경우가 많습니다.
+- 기존 Android MCP는 도구가 35~81개로 많아 선택 비용이 큽니다.
+- 오래된 ref는 조용히 잘못된 좌표를 누를 수 있고, adb는 타임아웃 없이 멈출 수 있습니다.
+
+### 주요 강점
+
+| 영역 | 결과 |
+|---|---|
+| 도구 수 | 7개 (`session/device/emulator/app/ui/screen/log`) |
+| 탭 | helper 경유 **2~5ms**, 순수 ADB 약 21~38ms |
+| 트리 | helper 사용 시 **10~57ms**, AVD uiautomator 약 2초 |
+| 배치 | 5회 탭 **6ms** (p50) |
+| 안전성 | generation + dirty + TTL로 오래된 ref 거부 |
+| 폴백 | `a11y > uiautomator > screenshot` |
+
+### 실측
+
+- 사용자 앱 19개 전부 실행 및 클릭 성공(17개는 UI 트리 ref 사용), 이후 `app.stop`.
+- MCP 호출 1000회 / 내부 동작 1800회: **실패 0건**.
+- MuMu가 멈춰 재시작해도 새로운 loopback 포트를 자동 인식.
+
+### 시작하기
+
+```bash
+go build -o bin/aam-mcp ./cmd/aam-mcp
+go build -o bin/aam-helper ./cmd/aam-helper
+bin/aam-helper setup
+```
+
+MCP 클라이언트 설정은 `mcp-config.example.json`을 참고하세요. 평상시에는 `ui.snapshot mode=tree`를 우선 사용하고, 스크린샷은 Canvas/WebView/게임 화면이나 시각적 증거가 필요할 때만 쓰세요.
