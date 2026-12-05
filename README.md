@@ -294,3 +294,5 @@ go vet ./...
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)
+
+> Star History 由 star-history.com 提供；当前仓库是 private，图表服务无法读取，公开后会自动显示曲线。
