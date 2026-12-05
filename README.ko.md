@@ -59,3 +59,11 @@ bin/aam-helper setup
 ```
 
 MCP 클라이언트 설정은 `mcp-config.example.json`을 참고하세요. 평상시에는 `ui.snapshot mode=tree`를 우선 사용하고, 스크린샷은 Canvas/WebView/게임 화면이나 시각적 증거가 필요할 때만 쓰세요.
+
+## Contributors
+
+- [0xAmoxicillin](https://github.com/0xAmoxicillin)
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)

@@ -59,3 +59,11 @@ bin/aam-helper setup
 ```
 
 Use `mcp-config.example.json` as the MCP client config. Prefer `ui.snapshot mode=tree`; use screenshot only for Canvas/WebView/game UI or visual evidence.
+
+## Contributors
+
+- [0xAmoxicillin](https://github.com/0xAmoxicillin)
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)

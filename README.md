@@ -287,4 +287,10 @@ go vet ./...
 - [COMPARISON.md](COMPARISON.md)：与 mobile-mcp / iksnerd / Badger 的定位分析
 - [tools/a11y-helper/README.md](tools/a11y-helper/README.md)：可选 helper 的安装、启用、卸载与安全说明
 
+## Contributors
 
+- [0xAmoxicillin](https://github.com/0xAmoxicillin)
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)
