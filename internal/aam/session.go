@@ -353,6 +353,18 @@ func verifyEmulatorSerialWith(ctx context.Context, client *adb.Client, serial st
 				}
 			}
 		}
+		// Restarted emulators frequently come back on a different host port,
+		// so a stale serial like 127.0.0.1:16416 must be re-checked against
+		// the live device list instead of failing outright.
+		if strings.HasPrefix(serial, "127.0.0.1:") || strings.HasPrefix(serial, "localhost:") {
+			if live, liveErr := client.WithSerial("").Devices(ctx); liveErr == nil {
+				for _, liveDevice := range live {
+					if liveDevice.Serial == serial && liveDevice.State == "device" && adb.HasEmulatorIdentity(liveDevice) {
+						return nil
+					}
+				}
+			}
+		}
 		return fmt.Errorf("DEVICE_NOT_SUPPORTED: v1 only supports Android emulators; %s looks like a real device", serial)
 	}
 	return fmt.Errorf("NO_DEVICE: serial %s not found", serial)

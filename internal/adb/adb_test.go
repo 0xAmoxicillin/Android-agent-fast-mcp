@@ -33,10 +33,10 @@ R58M123456A            unauthorized usb:1-1 transport_id:2
 	}
 }
 
-func TestIsEmulatorDoesNotTrustLoopbackAlone(t *testing.T) {
+func TestIsEmulatorTreatsLoopbackAsCandidate(t *testing.T) {
 	real := Device{Serial: "127.0.0.1:5555", State: "device", Model: "Pixel 8", Product: "shiba", Device: "shiba"}
-	if IsEmulator(real) {
-		t.Fatalf("loopback-forwarded real device must not be treated as emulator: %+v", real)
+	if !IsEmulator(real) {
+		t.Fatalf("loopback ADB endpoints are emulator candidates verified at session level: %+v", real)
 	}
 	mumu := Device{Serial: "127.0.0.1:16384", State: "device", Model: "MuMu"}
 	if !IsEmulator(mumu) {

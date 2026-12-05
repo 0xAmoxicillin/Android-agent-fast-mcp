@@ -171,6 +171,12 @@ func IsEmulator(device Device) bool {
 	if strings.HasPrefix(serial, "emulator-") {
 		return true
 	}
+	if strings.HasPrefix(serial, "127.0.0.1:") || strings.HasPrefix(serial, "localhost:") || strings.HasPrefix(serial, "[::1]:") {
+		// Loopback ADB ports are how third-party emulators (MuMu, LDPlayer,
+		// Nox) connect. Treat them as emulator candidates; session-level
+		// verification checks actual emulator properties before operations.
+		return true
+	}
 	return HasEmulatorIdentity(device)
 }
 
