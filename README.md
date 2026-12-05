@@ -1,8 +1,35 @@
+<div align="center">
+
 # Android Agent Fast MCP
 
-> 给 Agent 一双快速、稳定、精准的 Android 手。
+**给 Agent 一双快速、稳定、精准的 Android 手。**
+
+![Go](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat-square&logo=go)
+![MCP](https://img.shields.io/badge/MCP-stdio-7C3AED?style=flat-square)
+![Tools](https://img.shields.io/badge/tools-7-111827?style=flat-square)
+![License](https://img.shields.io/badge/license-private-gray?style=flat-square)
+
+</div>
+
 
 一个面向 Android 模拟器的轻量 MCP：**7 个工具、纯 ADB 默认、可选无障碍 helper**。它不负责反编译、Frida、抓包；它只负责让 Agent 连得快、看得快、点得准、出错能恢复。
+
+## TL;DR
+
+把 Agent 的大脑接到 Android 模拟器上：
+
+```text
+Agent (brain)
+   -- MCP / JSON-RPC -->
+AAM (hand)
+   -- ADB / a11y helper -->
+Emulator (AVD / MuMu / LDPlayer)
+```
+
+- 7 个工具：`session` / `device` / `emulator` / `app` / `ui` / `screen` / `log`
+- 默认纯 ADB；MuMu 没 `uiautomator` 时可显式启用 a11y helper
+- 优先 tree + ref；截图只是 fallback / 视觉证据
+- 热路径实测：tap **2–5ms**，tree **10–57ms**，batch 5 taps **6ms**
 
 ## 为什么做这个
 
@@ -31,6 +58,38 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | **不重的边界** | 不把 JADX/Frida/Burp/Ghidra 塞进 MCP；它们作为 sidecar/CLI |
 
 > 竞品数据来自公开文档/源码，尚未完成同一设备同机 benchmark。AAM 的数字是真实 MCP 工具往返实测，不宣称“全面快于竞品”。详见 [BENCHMARK.md](BENCHMARK.md) 与 [COMPARISON.md](COMPARISON.md)。
+
+## 压力测试（2026-12-05）
+
+用当前版本在 MuMu 上完成两轮实战：
+
+### 19 个用户 App 全量操作
+
+打开 → `mode=tree` 识别 → 点击 App 内控件 → 截图 → HOME → `app.stop`；执行 12 次拟人滑动。
+
+| 项 | 结果 |
+|---|---:|
+| 用户 App | 19 |
+| 成功打开 | **19 / 19** |
+| 成功点击 App 内控件 | **19 / 19**（其中 17 个用 ref） |
+| 拟人滑动 | 12 / 12 |
+| 每个 App 后清理 | 已执行 `app.stop` |
+
+[![Stress contact sheet](docs/assets/stress-contact-sheet.jpg)](docs/assets/stress-contact-sheet.jpg)
+
+- [Stress apps GIF](docs/assets/stress-apps.gif)
+- [Stress swipes GIF](docs/assets/stress-swipes.gif)
+
+### 1000 次操作压测
+
+| 操作 | n | 成功 | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| tap | 400 | 400 | **2.0ms** | 3.3ms | 13.2ms | 69.2ms |
+| tree snapshot | 300 | 300 | **48.3ms** | 52.2ms | 59.1ms | 198.6ms |
+| keyevent | 200 | 200 | 25.7ms | 39.4ms | 77.5ms | 602.5ms |
+| batch(5 taps) | 100 | 100 | **6.4ms** | 8.4ms | 11.2ms | 13.9ms |
+
+总计 1000 次 MCP 调用 / 1800 个内部动作，**0 失败**。
 
 ## 演示
 
@@ -68,19 +127,15 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 
 ## 它是怎么工作的
 
-```text
-Agent / LLM (brain)
-        |
-        | MCP over stdio (JSON-RPC)
-        v
-Android Agent Fast MCP (Go)
-        |
-        +-- pure ADB: uiautomator / input / screencap / logcat
-        |
-        +-- optional a11y helper APK (AccessibilityService, loopback socket)
-        |
-        v
-Android emulator (AVD / MuMu / LDPlayer / ...)
+```mermaid
+flowchart LR
+    A[Agent / LLM<br/>brain] -->|MCP stdio<br/>JSON-RPC| B[AAM<br/>Go server]
+    B -->|pure ADB| C[uiautomator / input<br/>screencap / logcat]
+    B -->|loopback socket| D[a11y helper APK<br/>AccessibilityService]
+    C --> E[AVD / MuMu / LDPlayer]
+    D --> E
+    B --> F[Session state<br/>generation / refs / capabilities]
+    F --> B
 ```
 
 后端优先级：

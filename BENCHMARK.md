@@ -128,3 +128,18 @@ Notes:
 结论：MCP 协议/调度层不是瓶颈；tree 热路径已经进入 10ms 级。全屏截图比 tree 慢约 30–100 倍，所以 **tree 是默认观察路径，截图只做 fallback/视觉证据**。
 
 设备侧注意：连续拉起 19 个 App 且不清理后台时，MuMu 的 `dumpsys` / `uiautomator` 可能触发 15s 超时。上层编排应在每个 App 后 `app.stop`，或分批测试；这不是 MCP 单方面延迟问题。
+
+## 2026-12-05 当前版本压力测试（MuMu）
+
+19 个用户 App 逐个 `launch → tree 识别 → 点击 App 内控件 → screenshot → HOME → app.stop`，12 次拟人滑动；随后 1000 次 MCP 调用压测（tap/tree/key/batch 混合）。
+
+| 操作 | n | 成功 | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| tap | 400 | 400 | **2.0ms** | 3.3ms | 13.2ms | 69.2ms |
+| tree snapshot | 300 | 300 | **48.3ms** | 52.2ms | 59.1ms | 198.6ms |
+| keyevent | 200 | 200 | 25.7ms | 39.4ms | 77.5ms | 602.5ms |
+| batch(5 taps) | 100 | 100 | **6.4ms** | 8.4ms | 11.2ms | 13.9ms |
+
+1000 次调用、1800 个内部动作，0 失败。原始数据：`demo-runs/stress-20261205-a/actions.jsonl` 与 `stress-1000.jsonl`（本机演示数据，不随源码仓库提交）。
+
+App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI 树 ref 点击；12 次滑动全部成功。截图接触表：`docs/assets/stress-contact-sheet.jpg`。
