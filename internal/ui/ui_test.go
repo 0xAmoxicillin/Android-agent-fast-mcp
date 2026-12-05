@@ -44,3 +44,24 @@ func TestParseTruncates(t *testing.T) {
 		t.Fatalf("expected one truncated element, got %+v", snapshot)
 	}
 }
+
+func TestParseCheckedSelectedAndPriority(t *testing.T) {
+	data := []byte(`<hierarchy>
+  <node class="android.widget.FrameLayout" resource-id="com.example:id/container" bounds="[0,0][1080,2400]" visible-to-user="true"/>
+  <node class="android.widget.CheckBox" text="Remember me" checkable="true" checked="true" bounds="[20,100][500,160]" visible-to-user="true"/>
+  <node class="android.widget.Button" text="Bottom action" bounds="[100,2200][980,2380]" clickable="true" visible-to-user="true"/>
+</hierarchy>`)
+	snapshot, err := Parse(data, 1, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Elements) != 1 {
+		t.Fatalf("expected one prioritized element: %+v", snapshot)
+	}
+	if snapshot.Elements[0].Text != "Remember me" || !snapshot.Elements[0].Checkable || !snapshot.Elements[0].Checked {
+		t.Fatalf("checked control should be prioritized and decoded: %+v", snapshot.Elements[0])
+	}
+	if !snapshot.Truncated {
+		t.Fatal("expected truncation flag")
+	}
+}

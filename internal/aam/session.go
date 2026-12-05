@@ -143,14 +143,17 @@ type BatchOutput struct {
 }
 
 type CaptureResult struct {
-	Path       string     `json:"path"`
-	MIME       string     `json:"mime"`
-	Bytes      int        `json:"bytes"`
-	Data       []byte     `json:"-"`
-	Serial     string     `json:"serial"`
-	Screen     ScreenInfo `json:"screen"`
-	Generation int        `json:"generation"`
-	Stale      bool       `json:"stale"`
+	Path        string     `json:"path"`
+	MIME        string     `json:"mime"`
+	Bytes       int        `json:"bytes"`
+	Data        []byte     `json:"-"`
+	Serial      string     `json:"serial"`
+	Screen      ScreenInfo `json:"screen"`
+	ImageWidth  int        `json:"image_width,omitempty"`
+	ImageHeight int        `json:"image_height,omitempty"`
+	Source      string     `json:"source,omitempty"`
+	Generation  int        `json:"generation"`
+	Stale       bool       `json:"stale"`
 }
 
 func NewSession(cfg Config) *Session {
@@ -242,8 +245,11 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 		// Installing/enabling is a one-time setup action and can take longer
 		// than a single snapshot's 5s budget. Do not let the snapshot context
 		// cancel a half-finished install or the forward/dial that follows it.
-		helperCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
+		// Keep the cancel func outside the if block so helperCtx is not
+		// shadowed and the forward/dial below use the same 90s setup budget.
+		var setupCancel context.CancelFunc
+		helperCtx, setupCancel = context.WithTimeout(context.Background(), 90*time.Second)
+		defer setupCancel()
 		if err := helper.Ensure(helperCtx, s.adb.WithSerial(s.serial), s.cfg.A11yAPKPath); err != nil {
 			if helperCtx.Err() != nil {
 				return nil, fmt.Errorf("CANCELLED: %w", helperCtx.Err())
@@ -273,6 +279,27 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 		case <-helperCtx.Done():
 			return nil, helperCtx.Err()
 		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	if lastErr != nil && s.cfg.A11yAutoInstall {
+		// Android/MuMu can kill the accessibility process while leaving the
+		// secure setting enabled. A plain dial then keeps failing until the
+		// service is toggled; recover once before entering backoff.
+		if rebindErr := helper.Rebind(helperCtx, s.adb.WithSerial(s.serial)); rebindErr == nil {
+			_, _ = s.adb.WithSerial("").Run(helperCtx, "forward", "--remove", hostPort)
+			if _, forwardErr := s.adb.WithSerial(s.serial).Run(helperCtx, "forward", hostPort, devicePort); forwardErr == nil {
+				for attempt := 0; attempt < 3; attempt++ {
+					client, lastErr = helper.Dial(helperCtx, fmt.Sprintf("127.0.0.1:%d", s.cfg.A11yPort), 2*time.Second)
+					if lastErr == nil {
+						break
+					}
+					select {
+					case <-helperCtx.Done():
+						return nil, helperCtx.Err()
+					case <-time.After(300 * time.Millisecond):
+					}
+				}
+			}
 		}
 	}
 	if lastErr != nil {
@@ -356,7 +383,7 @@ func verifyEmulatorSerialWith(ctx context.Context, client *adb.Client, serial st
 		// Restarted emulators frequently come back on a different host port,
 		// so a stale serial like 127.0.0.1:16416 must be re-checked against
 		// the live device list instead of failing outright.
-		if strings.HasPrefix(serial, "127.0.0.1:") || strings.HasPrefix(serial, "localhost:") {
+		if strings.HasPrefix(serial, "127.0.0.1:") || strings.HasPrefix(serial, "localhost:") || strings.HasPrefix(serial, "[::1]:") {
 			if live, liveErr := client.WithSerial("").Devices(ctx); liveErr == nil {
 				for _, liveDevice := range live {
 					if liveDevice.Serial == serial && liveDevice.State == "device" && adb.HasEmulatorIdentity(liveDevice) {
@@ -497,20 +524,27 @@ func (s *Session) AutoConnect(ctx context.Context) (map[string]any, error) {
 	s.mu.Unlock()
 	existing, _ := adbClient.Devices(ctx)
 	for _, device := range existing {
-		if device.State == "device" && device.Emulator {
-			s.mu.Lock()
-			s.serial = device.Serial
-			s.adb = adbClient.WithSerial(device.Serial)
-			s.serialVerified = true
-			s.serialVerifiedAt = time.Now()
-			s.resetUI()
-			s.mu.Unlock()
-			return map[string]any{
-				"serial":    device.Serial,
-				"connected": true,
-				"reused":    true,
-			}, nil
+		if device.State != "device" || !device.Emulator {
+			continue
 		}
+		// ParseDevices treats all loopback serials as emulator candidates, so
+		// the reuse path must run the same identity check as select/connect.
+		// Otherwise an SSH/USB-forwarded real device could be adopted here.
+		if verifyErr := verifyEmulatorSerialWith(ctx, adbClient, device.Serial); verifyErr != nil {
+			continue
+		}
+		s.mu.Lock()
+		s.serial = device.Serial
+		s.adb = adbClient.WithSerial(device.Serial)
+		s.serialVerified = true
+		s.serialVerifiedAt = time.Now()
+		s.resetUI()
+		s.mu.Unlock()
+		return map[string]any{
+			"serial":    device.Serial,
+			"connected": true,
+			"reused":    true,
+		}, nil
 	}
 	candidates := []string{
 		"127.0.0.1:5554",
@@ -643,8 +677,6 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
-	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -654,11 +686,11 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 	}
 	var data []byte
 	source := "uiautomator"
+	// Helper install/enable/forward/dial is setup, not observation. Keep it
+	// off the snapshot budget, then give the actual dump a full timeout.
 	helperClient, helperErr := s.ensureHelper(ctx)
-	// ensureHelper may have installed/enabled the helper and consumed the
-	// snapshot budget. Give the actual dump a fresh budget in that case.
-	ctx, renewCancel := renewContext(ctx, snapshotTimeout)
-	defer renewCancel()
+	ctx, cancel := withActionTimeout(ctx, snapshotTimeout)
+	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
@@ -669,7 +701,9 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 			s.lastTreeSource = "a11y"
 		} else if ctx.Err() != nil {
 			return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
-		} else {
+		} else if !helper.IsOperationError(dumpErr) {
+			// A reachable helper that rejects an operation is not a transport
+			// failure; keep the connection and fall back to uiautomator.
 			s.helperFailed(dumpErr)
 		}
 	}
@@ -739,10 +773,6 @@ func (s *Session) Tap(ctx context.Context, ref string, generation, x, y int) (*T
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	// Start the action budget only after the queued call has acquired the
-	// session lock; time spent waiting behind a slow capture is not tap time.
-	ctx, cancel := context.WithTimeout(ctx, tapTimeout)
-	defer cancel()
 	return s.tapLocked(ctx, ref, generation, x, y, true)
 }
 
@@ -776,25 +806,30 @@ func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y in
 	if x < 0 || y < 0 {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: tap coordinates must be non-negative")
 	}
-	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-		opCtx, cancel := renewContext(ctx, tapTimeout)
-		defer cancel()
-		if tapErr := clientHelper.Tap(opCtx, x, y); tapErr == nil {
+	// Resolve/install the helper before starting the action budget so a slow
+	// setup cannot consume the tap timeout. The action still derives from the
+	// caller context and is cancelled if the caller cancels.
+	clientHelper, helperErr := s.ensureHelper(ctx)
+	ctx, cancel := withActionTimeout(ctx, tapTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	if helperErr == nil {
+		if tapErr := clientHelper.Tap(ctx, x, y); tapErr == nil {
 			if invalidate {
 				s.dirty = true
 			}
 			return &TapResult{
 				Serial: s.serial, Ref: ref, X: x, Y: y,
-				Generation: s.generation, Stale: invalidate,
+				Generation: s.generation, Stale: true,
 			}, nil
-		} else if opCtx.Err() != nil {
-			return nil, fmt.Errorf("CANCELLED: %w", opCtx.Err())
-		} else {
+		} else if ctx.Err() != nil {
+			return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
+		} else if !helper.IsOperationError(tapErr) {
 			s.helperFailed(tapErr)
 		}
 	}
-	ctx, renewCancel := renewContext(ctx, tapTimeout)
-	defer renewCancel()
 	if _, err := client.Shell(ctx, "input", "tap", strconv.Itoa(x), strconv.Itoa(y)); err != nil {
 		// The tap may have reached the device before the adb call failed.
 		s.dirty = true
@@ -809,7 +844,7 @@ func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y in
 		X:          x,
 		Y:          y,
 		Generation: s.generation,
-		Stale:      invalidate,
+		Stale:      true,
 	}, nil
 }
 
@@ -819,8 +854,6 @@ func (s *Session) Type(ctx context.Context, text string, clear bool) (map[string
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, typeTimeout)
-	defer cancel()
 	return s.typeLocked(ctx, text, clear)
 }
 
@@ -834,7 +867,7 @@ func (s *Session) typeLocked(ctx context.Context, text string, clear bool) (map[
 	if !utf8.ValidString(text) {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: text is not valid UTF-8")
 	}
-	if len(text) > 1024 {
+	if utf8.RuneCountInString(text) > 1024 {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: text exceeds 1024 characters")
 	}
 	hasNonASCII := false
@@ -853,22 +886,37 @@ func (s *Session) typeLocked(ctx context.Context, text string, clear bool) (map[
 	// The accessibility helper can set arbitrary CharSequence text (including
 	// Unicode) and can replace a focused field atomically. Use it for Unicode
 	// and for clear=true; pure ASCII append keeps the ADB input semantics.
+	// Resolve/setup the helper before starting the action budget. Pure ASCII
+	// append does not need it and must not pay for a helper connection.
+	var clientHelper *helper.Client
+	var helperErr error
 	if clear || hasNonASCII {
-		if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-			opCtx, cancel := renewContext(ctx, typeTimeout)
-			defer cancel()
+		clientHelper, helperErr = s.ensureHelper(ctx)
+	} else {
+		helperErr = fmt.Errorf("accessibility helper not required")
+	}
+	ctx, cancel := withActionTimeout(ctx, typeTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	if clear || hasNonASCII {
+		if helperErr == nil {
 			var setErr error
 			if clear {
-				setErr = clientHelper.SetText(opCtx, text)
+				setErr = clientHelper.SetText(ctx, text)
 			} else {
-				setErr = clientHelper.AppendText(opCtx, text)
+				setErr = clientHelper.AppendText(ctx, text)
 			}
 			if setErr == nil {
 				s.dirty = true
 				return map[string]any{"serial": s.serial, "typed": len(text), "generation": s.generation, "stale": true}, nil
 			}
-			if opCtx.Err() != nil {
-				return nil, fmt.Errorf("CANCELLED: %w", opCtx.Err())
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
+			}
+			if !helper.IsOperationError(setErr) {
+				s.helperFailed(setErr)
 			}
 			if hasNonASCII {
 				return nil, fmt.Errorf("INPUT_FAILED: accessibility helper could not set text: %w", setErr)
@@ -878,8 +926,6 @@ func (s *Session) typeLocked(ctx context.Context, text string, clear bool) (map[
 			return nil, fmt.Errorf("UNSUPPORTED_UNICODE: install the a11y helper for Unicode input, or use printable ASCII")
 		}
 	}
-	ctx, renewCancel := renewContext(ctx, typeTimeout)
-	defer renewCancel()
 	if strings.Contains(text, "%s") {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: literal %%s is reserved by Android input text; use a helper for this text")
 	}
@@ -938,17 +984,11 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
-// renewContext gives an operation a full budget after a potentially slow
-// helper install/enable step. If the original context is still live it is
-// returned unchanged.
-func renewContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if ctx.Err() == nil {
-		return ctx, func() {}
-	}
-	if ctx.Err() == context.DeadlineExceeded {
-		return context.WithTimeout(context.Background(), timeout)
-	}
-	return ctx, func() {}
+// withActionTimeout starts an action budget from the caller's context. Setup
+// work (helper install/forward/dial) is deliberately done before this call so
+// it cannot consume the action timeout.
+func withActionTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, timeout)
 }
 
 func (s *Session) Key(ctx context.Context, key string) (map[string]any, error) {
@@ -982,8 +1022,6 @@ func (s *Session) Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) (ma
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, swipeTimeout)
-	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -1002,21 +1040,20 @@ func (s *Session) Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) (ma
 }
 
 func (s *Session) swipeLocked(ctx context.Context, client *adb.Client, x1, y1, x2, y2, durationMS int) error {
-	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
-		opCtx, cancel := renewContext(ctx, swipeTimeout)
-		defer cancel()
-		if swipeErr := clientHelper.Swipe(opCtx, x1, y1, x2, y2, durationMS); swipeErr == nil {
+	clientHelper, helperErr := s.ensureHelper(ctx)
+	ctx, cancel := withActionTimeout(ctx, swipeTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("CANCELLED: %w", err)
+	}
+	if helperErr == nil {
+		if swipeErr := clientHelper.Swipe(ctx, x1, y1, x2, y2, durationMS); swipeErr == nil {
 			return nil
-		} else if opCtx.Err() != nil {
-			return fmt.Errorf("CANCELLED: %w", opCtx.Err())
-		} else {
+		} else if ctx.Err() != nil {
+			return fmt.Errorf("CANCELLED: %w", ctx.Err())
+		} else if !helper.IsOperationError(swipeErr) {
 			s.helperFailed(swipeErr)
 		}
-		ctx = opCtx
-	} else {
-		var renewCancel context.CancelFunc
-		ctx, renewCancel = renewContext(ctx, swipeTimeout)
-		defer renewCancel()
 	}
 	_, err := client.Shell(ctx, "input", "swipe",
 		strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2),
@@ -1275,13 +1312,15 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 }
 
 func (s *Session) Capture(ctx context.Context) (*CaptureResult, error) {
+	return s.CaptureWithWidth(ctx, 0)
+}
+
+func (s *Session) CaptureWithWidth(ctx context.Context, maxWidth int) (*CaptureResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, captureTimeout)
-	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -1289,9 +1328,37 @@ func (s *Session) Capture(ctx context.Context) (*CaptureResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := client.ExecOut(ctx, "screencap", "-p")
-	if err != nil {
-		return nil, err
+	// The a11y helper can take a screenshot through AccessibilityService
+	// (Android 11+) and downscale on-device; this avoids the ~1.2s
+	// `screencap -p` transfer on MuMu. Fall back to ADB when unavailable.
+	helperClient, helperErr := s.ensureHelper(ctx)
+	ctx, cancel := withActionTimeout(ctx, captureTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("CANCELLED: %w", err)
+	}
+	var data []byte
+	source := "adb"
+	if helperErr == nil {
+		data, err = helperClient.Screenshot(ctx, maxWidth)
+		if err == nil {
+			source = "a11y"
+		} else if ctx.Err() != nil {
+			return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
+		} else if !helper.IsOperationError(err) {
+			s.helperFailed(err)
+		}
+	}
+	imageWidth, imageHeight := pngDimensions(data)
+	if data == nil {
+		data, err = client.ExecOut(ctx, "screencap", "-p")
+		if err != nil {
+			return nil, err
+		}
+		if resized, width, height, resizeErr := resizePNG(data, maxWidth); resizeErr == nil {
+			data = resized
+			imageWidth, imageHeight = width, height
+		}
 	}
 	if err := os.MkdirAll(s.cfg.ScreenshotDir, 0o700); err != nil {
 		return nil, err
@@ -1302,14 +1369,17 @@ func (s *Session) Capture(ctx context.Context) (*CaptureResult, error) {
 	}
 	screen, _ := s.screenInfo(ctx)
 	return &CaptureResult{
-		Path:       path,
-		MIME:       "image/png",
-		Bytes:      len(data),
-		Data:       data,
-		Serial:     s.serial,
-		Screen:     screen,
-		Generation: s.generation,
-		Stale:      s.dirty,
+		Path:        path,
+		MIME:        "image/png",
+		Bytes:       len(data),
+		Data:        data,
+		Serial:      s.serial,
+		Screen:      screen,
+		ImageWidth:  imageWidth,
+		ImageHeight: imageHeight,
+		Source:      source,
+		Generation:  s.generation,
+		Stale:       s.dirty,
 	}, nil
 }
 
@@ -1387,7 +1457,7 @@ func (s *Session) ListApps(ctx context.Context, includeSystem bool) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	var packages []string
+	packages := []string{}
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "package:") {

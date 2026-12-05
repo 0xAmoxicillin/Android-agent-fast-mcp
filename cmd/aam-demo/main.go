@@ -109,6 +109,11 @@ func main() {
 			fmt.Fprintf(d.report, "- `%s` → `%s`\n", pkg, filepath.Base(path))
 		}
 		d.logAction(map[string]any{"type": "launch", "package": pkg, "ok": true, "screenshot": path})
+		// Do not leave every demo app running: MuMu/AVD system load from
+		// accumulated background apps is what makes dumpsys/uiautomator time out.
+		if _, err := d.call(ctx, "app", map[string]any{"action": "stop", "package": pkg}); err != nil {
+			fmt.Fprintf(d.report, "- `%s` stop failed: %v\n", pkg, err)
+		}
 	}
 
 	_ = d.key(ctx, "KEYCODE_HOME")

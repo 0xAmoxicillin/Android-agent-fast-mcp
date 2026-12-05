@@ -6,8 +6,10 @@ that do not ship `uiautomator` (for example MuMu). It uses an
 
 - `dump`  -> accessibility tree XML (typically 10–50ms warm)
 - `tap`   -> gesture dispatch by coordinates
-- `swipe` -> gesture dispatch
+- `swipe` -> gesture dispatch (waits for gesture completion)
+- `screenshot` -> Android 11+ screenshot API, with optional `max_width`
 - `text`  -> replace the focused editable field (`ACTION_SET_TEXT`)
+- `append` -> append to a non-password focused field
 - `ping`
 
 The Go MCP talks to it through `adb forward tcp:<port> tcp:<port>` when started
@@ -56,7 +58,11 @@ bin/aam-mcp --adb /opt/homebrew/bin/adb --a11y-port 27183
 
 Then `ui.snapshot mode=tree` reports `source: "a11y"`. On first startup,
 `aam-mcp` can also ask through MCP form elicitation whether to enable the
-helper; clients without elicitation should use `bin/aam-helper setup`.
+helper; clients without elicitation should use `bin/aam-helper setup`. If an
+emulator kills or unbinds the helper process, run `bin/aam-helper enable`
+again; unlock the emulator first because accessibility services do not bind
+while the user is locked. A clean APK reinstall may also require a disable /
+enable cycle.
 
 ## Disable / remove
 

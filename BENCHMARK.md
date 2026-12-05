@@ -140,13 +140,13 @@ Notes:
 | keyevent | 200 | 200 | 25.7ms | 39.4ms | 77.5ms | 602.5ms |
 | batch(5 taps) | 100 | 100 | **6.4ms** | 8.4ms | 11.2ms | 13.9ms |
 
-1000 次调用、1800 个内部动作，0 失败。原始数据：`demo-runs/stress-20261205-a/actions.jsonl` 与 `stress-1000.jsonl`（本机演示数据，不随源码仓库提交）。
+1000 次调用、1800 个内部动作，0 失败。原始本机演示目录已在最终验收后清理，仓库保留汇总数据与 `docs/assets` 媒体。
 
 App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI 树 ref 点击；12 次滑动全部成功。截图接触表：`docs/assets/stress-contact-sheet.jpg`。
 
 ## 2026-12-05 Round B：重启后复跑（MuMu）
 
-第一轮复跑中 MuMu（已连续运行 1 天 8 小时）在 ADB 层挂死：进程 CPU 99%、ADB 端口拒绝连接。按约定直接重启 MuMu 进程后，它换到 `127.0.0.1:16416` 端口。AAM 为此补了 loopback 模拟器候选识别与 serial 复核（commit `10a81ea`）。
+第一轮复跑中 MuMu（已连续运行 1 天 8 小时）在 ADB 层挂死：进程 CPU 99%、ADB 端口拒绝连接。按约定直接重启 MuMu 进程后，它换到 `127.0.0.1:16416` 端口。AAM 已补上 loopback 模拟器候选识别与 serial 复核，当前版本会在重启换端口后重新校验设备身份。
 
 用新端口在同一台 MuMu 上完整复跑，每个 App 后 `app.stop`：
 
@@ -167,3 +167,36 @@ App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI �
 | batch(5 taps) | **5.6ms** | 7.3ms | 7.8ms | 55.3ms | 0/100 |
 
 结论：重复性与第一轮一致；MuMu 挂死后重启换端口也能被 AAM 正确识别。现在遇到模拟器 ADB 挂死时，可以直接 kill 并重启 MuMu 进程。
+
+## 2026-12-05 最终构建：同机竞品对比（MuMu）
+
+同一台 MuMu（`127.0.0.1:16417`，Android 12，1440x2560），同一页面，完整 MCP `tools/call` 往返；每个数字都是本机实测，不是 README 估算。
+
+| 操作 | AAM | adb-mcp v0.25.0 | mobile-mcp v1.0.21 |
+|---|---:|---:|---:|
+| 冷启动 initialize | **39.3ms** | 41.4ms | 2436ms |
+| tree p50 / 成功率 | **52.5ms** / 30/30 | 1611ms / **0/30**（MuMu 无 `uiautomator`） | 174.8ms / 30/30 |
+| tap p50 / 成功率 | **2.3ms** / 50/50 | 31.1ms / 50/50 | 25.6ms / 50/50 |
+| screenshot p50 | 304ms（冷启动长尾 2.8s） | 1198ms | **170ms** |
+| batch 5 taps p50 | **11.7ms** | 152ms | 130ms |
+| swipe 300ms p50 | **307ms** | 350ms | 1038ms |
+
+说明：
+
+- AAM 的 tree/tap/batch 走 a11y helper；截图也走 helper 的 `AccessibilityService.takeScreenshot`，`max_width=760`，热态 150–390ms。mobile-mcp 截图更快，是因为它在设备上常驻了 `mobilecli` 服务；AAM 不引入额外常驻进程。
+- adb-mcp 的 tree 在 MuMu 上完全不可用（`uiautomator: inaccessible or not found`）；它的 tap/screenshot/batch/swipe 仍可用。
+- 三方 swipe 语义不完全相同：AAM 和 adb-mcp 是 300ms 坐标 swipe，mobile-mcp 是方向 + 距离；mobile-mcp 的 1038ms 包含其自身等待策略。
+- 未测 Badger：没有找到对应的公开 MCP 仓库/可复现安装方式，不把调研数据混进实测。
+
+### 最终构建 1000 次压测
+
+| 操作 | n | 成功 | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| tap | 400 | 400 | **2.2ms** | 3.7ms | 8.9ms | 66.2ms |
+| tree | 300 | 300 | **50.4ms** | 58.4ms | 94.9ms | 276.2ms |
+| key | 200 | 200 | 24.5ms | 41.8ms | 49.2ms | 332.2ms |
+| batch(5 taps) | 100 | 100 | **5.5ms** | 7.8ms | 54.2ms | 58.4ms |
+
+1000 次调用 / 1800 个内部动作，0 失败。19 个用户 App 打开 19/19、点击 19/19（其中 13 个用 ref）、12 次滑动全过；`com.android.adbkeyboard` 无启动 Activity，按预期报 `APP_LAUNCH_FAILED`。
+
+> 旧数据中的“5 次 swipe batch 17ms”是异步派发耗时，不代表手势完成；现在 helper 默认等待 `onCompleted`，5 次 300ms swipe 约 1.6s，这是正确的物理耗时。

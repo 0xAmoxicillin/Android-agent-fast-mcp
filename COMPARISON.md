@@ -5,11 +5,11 @@
 
 ## 0. 证据等级（先看这里）
 
-本文不是完整的同机横向 benchmark。
+本文现在包含 2026-12-05 的**同机竞品实测**，不再是只读 README 的估算。
 
-- **AAM 数据是真实实测**：MuMuPlayer 上启动、截图、点击、批量、滑动和 `aam-bench` 采样都实际执行过。
-- **竞品数据目前来自 GitHub README、源码和发布信息**：`mobile-mcp`、`iksnerd/adb-mcp`、`android-pilot`、`appium-mcp`、Badger 没有在同一台 MuMu/AVD 上由我完整跑同一套测试。
-- 因此本文可以用于**能力边界和架构判断**，不能用于宣称“AAM 延迟已经全面超过它们”。
+- **AAM / adb-mcp / mobile-mcp 数据是真实同机实测**：同一台 MuMu（127.0.0.1:16417，Android 12，1440x2560），同一页面，完整 MCP `tools/call` 往返。
+- **Badger 仍未同机实测**：没有找到可复现的公开 MCP 安装方式，本文只保留能力层面的判断。
+- 竞品版本：adb-mcp v0.25.0、mobile-mcp v1.0.21；AAM 当前工作树。
 - `mikechambers/adb-mcp` 是 Adobe 工具 MCP，不是 Android MCP，已排除。
 
 ## 1. 结论先行
@@ -27,9 +27,9 @@
 
 | 方案 | 平台 | 工具面 | 主要优势 | 主要短板 |
 |---|---|---:|---|---|
-| **AAM（我们）** | Android 模拟器 | 7 | 纯 ADB、点击路径短、批量、超时、截图降级 | 真机暂未接入；MuMu 无 UI 树时只能截图降级 |
-| `mobile-next/mobile-mcp` | Android + iOS，真机 + 模拟器 | 约 35 | 成熟、跨平台、Accessibility ref、批量命令 | 工具面更大；不是安全测试工具 |
-| `iksnerd/adb-mcp` | Android | 81 | Android 工具非常全，AVD/日志/Gradle/生物识别等 | 项目较新；工具多，Agent 选择成本高 |
+| **AAM（我们）** | Android 模拟器 | 7 | 纯 ADB + 可选 a11y helper、点击/树/批量快、超时、截图降级 | 真机暂未接入；helper 需要显式安装 |
+| `mobile-next/mobile-mcp` | Android + iOS，真机 + 模拟器 | 36 | 成熟、跨平台、Accessibility ref、批量命令、设备端 mobilecli | 工具面更大；冷启动约 2.4s |
+| `iksnerd/adb-mcp` | Android | 81 | Android 工具非常全，AVD/日志/Gradle/生物识别等 | 工具多，Agent 选择成本高；MuMu 上拿不到 tree |
 | `minhalvp/android-pilot` | Android | 7 | 轻、元素 ref、工具面小 | alpha；功能面窄 |
 | `appium/appium-mcp` | Android + iOS | 约 31 | 标准 WebDriver/Appium 自动化，稳定测试体系 | 依赖重、启动慢，不适合临时快速控制 |
 | **Badger** | Android | 59 | JADX、Frida、抓包、APK 分析、报告 | 不是轻量点击层；架构更重 |
@@ -53,7 +53,18 @@
 - 冷启动首张截图约 840ms，热态后明显下降到约 230ms。
 - 标准 AVD 有 `uiautomator` 时走 UI 树 + ref，不依赖截图。
 
-**2026-12-04 复测修正**：当前工作树在 MuMu 1440x2560 上 `screencap -p` 约 0.63s，`mode=screenshot` MCP 往返 p50 约 685ms，未能复现早期的 229ms；AVD API 36 上 `mode=screenshot` p50 约 288ms，`mode=tree`（uiautomator）约 2.0s，`ui.tap` 约 21ms。因此截图降级是“可用兜底/快速观察”，不是低 token 或低延迟的绝对优势；ref 主链路仍受 uiautomator 启动和 idle wait 限制。详见 `BENCHMARK.md`。
+**2026-12-05 同机实测**：
+
+| 操作 | AAM | adb-mcp | mobile-mcp |
+|---|---:|---:|---:|
+| 冷启动 initialize | **39ms** | 41ms | 2436ms |
+| tree p50 | **52.5ms** | 失败 | 174.8ms |
+| tap p50 | **2.3ms** | 31.1ms | 25.6ms |
+| screenshot p50 | 304ms | 1198ms | **170ms** |
+| batch 5 taps p50 | **11.7ms** | 152ms | 130ms |
+| swipe 300ms p50 | **307ms** | 350ms | 1038ms |
+
+AAM 的 tree/tap/batch 走 a11y helper；截图也走 helper 的 `takeScreenshot`。mobile-mcp 截图更快是因为设备端 `mobilecli`；AAM 不引入额外常驻进程。详见 `BENCHMARK.md`。
 
 **可选 a11y helper（2026-12-04 原型）**：对没有 `uiautomator` 的 MuMu，可以显式安装 `tools/a11y-helper` 的无障碍 helper APK，并通过 `--a11y-port 27183` 启用。实测 MuMu 上 `ui.snapshot mode=tree` 热态 10–62ms（p50 约 26–53ms），ref tap 约 7ms；首次调用含 adb forward/连接约 270ms。该能力默认关闭，未安装/失败时自动回退纯 ADB；它不是 v1 的必需依赖。
 
@@ -73,7 +84,7 @@
 - MuMu 同时缺少 `uiautomator` 和 `monkey`，UI 树只能靠截图降级。
 - 连续启动多个 App 后，MuMu 自身可能冻结；这不是 MCP 单方面的延迟问题，但需要 watchdog/重启策略。
 - 真机暂未接入，当前只验证模拟器。
-- 尚未在同一台设备上完成 `AAM vs mobile-mcp vs iksnerd/adb-mcp` 的正式竞品基准。
+- Badger 尚未完成同机基准；adb-mcp 与 mobile-mcp 已完成。
 
 ## 6. 最终产品定位
 
@@ -105,4 +116,4 @@
 
 只有完成这组同机对比，才能把“更优秀”从工程判断升级为可复现的市场结论。当前状态应表述为：
 
-> AAM 在自己的实测场景中点击延迟很低、工具面很小；对竞品目前只完成了能力调研，尚未完成同机性能对比。
+> AAM 在同一台 MuMu 上 tree/tap/batch 领先 mobile-mcp 与 adb-mcp，截图与 mobile-mcp 接近；工具面最小。

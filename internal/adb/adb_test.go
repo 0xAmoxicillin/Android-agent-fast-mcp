@@ -131,3 +131,38 @@ func TestForegroundUnknownReturnsError(t *testing.T) {
 		t.Fatal("expected FOREGROUND_UNKNOWN error")
 	}
 }
+
+func TestDensityPrefersOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-adb")
+	script := `#!/bin/sh
+echo "Physical density: 440"
+echo "Override density: 320"
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := New(path, "")
+	density, err := client.Density(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if density != 320 {
+		t.Fatalf("override density ignored: %d", density)
+	}
+}
+
+func TestRunCancelledContext(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "slow-adb")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nsleep 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := New(path, "")
+	client.Timeout = 10 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.Run(ctx, "version"); err == nil || !strings.Contains(err.Error(), "CANCELLED") {
+		t.Fatalf("expected CANCELLED, got %v", err)
+	}
+}

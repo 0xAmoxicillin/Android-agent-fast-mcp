@@ -3,6 +3,7 @@ package helper
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"testing"
@@ -57,6 +58,95 @@ func TestClientDumpAndTap(t *testing.T) {
 	}
 	if err := client.Tap(ctx, 10, 20); err != nil {
 		t.Fatal(err)
+	}
+	<-done
+}
+
+func TestOperationErrorKeepsConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		for i := 0; i < 2; i++ {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var request map[string]any
+			_ = json.Unmarshal(line, &request)
+			response := map[string]any{"ok": true}
+			if i == 0 {
+				response = map[string]any{"ok": false, "error": "password field does not support append"}
+			}
+			data, _ := json.Marshal(response)
+			_, _ = writer.Write(append(data, '\n'))
+			_ = writer.Flush()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	client, err := Dial(ctx, listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Tap(ctx, 10, 20); err == nil || !IsOperationError(err) {
+		t.Fatalf("expected OperationError, got %v", err)
+	}
+	if err := client.Ping(ctx); err != nil {
+		t.Fatalf("connection should remain usable after a business error: %v", err)
+	}
+	<-done
+}
+
+func TestClientScreenshot(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	want := []byte("png-data")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		if _, err := reader.ReadBytes('\n'); err != nil {
+			return
+		}
+		response, _ := json.Marshal(map[string]any{"ok": true, "image": base64.StdEncoding.EncodeToString(want)})
+		_, _ = writer.Write(append(response, '\n'))
+		_ = writer.Flush()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	client, err := Dial(ctx, listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	got, err := client.Screenshot(ctx, 760)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("screenshot bytes = %q, want %q", got, want)
 	}
 	<-done
 }

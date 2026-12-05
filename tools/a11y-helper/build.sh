@@ -39,10 +39,26 @@ if [ ! -x "$JAVA_HOME/bin/javac" ]; then
 fi
 
 mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/compiled"
+JAVA_SOURCES=()
+while IFS= read -r java_file; do
+  JAVA_SOURCES+=("$java_file")
+done < <(find "$ROOT/tools/a11y-helper/src" -name '*.java' -print)
+if [ "${#JAVA_SOURCES[@]}" -eq 0 ]; then
+  echo "no Java sources found" >&2
+  exit 1
+fi
 "$JAVA_HOME/bin/javac" -source 8 -target 8 -cp "$ANDROID_JAR" -d "$WORK/classes" \
-  "$ROOT/tools/a11y-helper/src/com/aam/helper/AamAccessibilityService.java"
+  "${JAVA_SOURCES[@]}"
+CLASS_FILES=()
+while IFS= read -r class_file; do
+  CLASS_FILES+=("$class_file")
+done < <(find "$WORK/classes" -name '*.class' -print)
+if [ "${#CLASS_FILES[@]}" -eq 0 ]; then
+  echo "no compiled classes found" >&2
+  exit 1
+fi
 JAVA_HOME="$JAVA_HOME" "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 24 \
-  --output "$WORK/dex" "$WORK/classes/com/aam/helper/AamAccessibilityService.class"
+  --output "$WORK/dex" "${CLASS_FILES[@]}"
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/tools/a11y-helper/res" -o "$WORK/compiled/"
 "$BUILD_TOOLS/aapt2" link -o "$WORK/base.apk" \
   --manifest "$ROOT/tools/a11y-helper/AndroidManifest.xml" -I "$ANDROID_JAR" \

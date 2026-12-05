@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/adb"
 )
 
 const fakeADB = `#!/bin/sh
@@ -604,4 +606,115 @@ func TestBatchValidationFailureDoesNotInvalidateRefs(t *testing.T) {
 	if _, err := session.Tap(ctx, "e1", snapshot.Generation, 0, 0); err != nil {
 		t.Fatalf("refs should remain valid after validation-only failure: %v", err)
 	}
+}
+
+func TestTypeRuneLimitNotByteLimit(t *testing.T) {
+	session := newFakeSession(t)
+	_, err := session.Type(context.Background(), strings.Repeat("你", 400), false)
+	if err == nil {
+		t.Fatal("expected pure-ADB Unicode rejection")
+	}
+	if strings.Contains(err.Error(), "exceeds 1024 characters") {
+		t.Fatalf("400 Chinese characters must not hit the byte-based limit: %v", err)
+	}
+	if !strings.Contains(err.Error(), "UNSUPPORTED_UNICODE") {
+		t.Fatalf("expected UNSUPPORTED_UNICODE, got %v", err)
+	}
+}
+
+func TestAutoConnectRejectsLoopbackRealDevice(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"getprop ro.kernel.qemu"*) echo "" ;;
+  *"devices -l"*) echo "List of devices attached"; echo "127.0.0.1:5555 device product:shiba model:Pixel_8 device:shiba transport_id:1" ;;
+  *"shell getprop"*) echo "ro.product.model=Pixel 8" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := adb.New(path, "")
+	if err := verifyEmulatorSerialWith(context.Background(), client, "127.0.0.1:5555"); err == nil {
+		t.Fatal("loopback-forwarded real device must be rejected")
+	}
+}
+
+func TestVerifyAcceptsIPv6LoopbackEmulator(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"getprop ro.kernel.qemu"*) echo "" ;;
+  *"devices -l"*) echo "List of devices attached"; echo "[::1]:5555 device product:MuMu model:MuMu device:MuMu transport_id:1" ;;
+  *"shell getprop"*) echo "ro.product.model=MuMu" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := adb.New(path, "")
+	if err := verifyEmulatorSerialWith(context.Background(), client, "[::1]:5555"); err != nil {
+		t.Fatalf("IPv6 loopback emulator should be accepted: %v", err)
+	}
+}
+
+func TestTypeHelperBusinessErrorDoesNotKillHelper(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		for i := 0; i < 2; i++ {
+			if _, err := reader.ReadBytes('\n'); err != nil {
+				return
+			}
+			response := map[string]any{"ok": true}
+			if i == 0 {
+				response = map[string]any{"ok": false, "error": "password field does not support append"}
+			}
+			data, _ := json.Marshal(response)
+			_, _ = writer.Write(append(data, '\n'))
+			_ = writer.Flush()
+		}
+	}()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
+  *"devices -l"*) echo "List of devices attached"; echo "emulator-5554 device product:test model:test device:test transport_id:1" ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens"), A11yPort: port})
+	if _, err := session.Type(context.Background(), "你", false); err == nil || !strings.Contains(err.Error(), "INPUT_FAILED") {
+		t.Fatalf("expected INPUT_FAILED, got %v", err)
+	}
+	if session.helper == nil {
+		t.Fatal("business error must not tear down a healthy helper connection")
+	}
+	if _, err := session.Type(context.Background(), "好", false); err != nil {
+		t.Fatalf("helper should remain usable after a business error: %v", err)
+	}
+	<-done
 }

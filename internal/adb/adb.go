@@ -78,6 +78,9 @@ func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
 	cmd.Stderr = &stderr
 	err = cmd.Run()
 	if err != nil {
+		if ctx.Err() == context.Canceled {
+			return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())
+		}
 		message := strings.TrimSpace(stderr.String())
 		stdoutMessage := strings.TrimSpace(stdout.String())
 		if message == "" {
@@ -266,14 +269,22 @@ func (c *Client) ScreenSize(ctx context.Context) (int, int, error) {
 	return width, height, nil
 }
 
-var densityPattern = regexp.MustCompile(`(?m)(?:Physical|Override) density:\s*(\d+)`)
+var (
+	physicalDensityPattern = regexp.MustCompile(`(?m)Physical density:\s*(\d+)`)
+	overrideDensityPattern = regexp.MustCompile(`(?m)Override density:\s*(\d+)`)
+)
 
 func (c *Client) Density(ctx context.Context) (int, error) {
 	output, err := c.Shell(ctx, "wm", "density")
 	if err != nil {
 		return 0, err
 	}
-	match := densityPattern.FindStringSubmatch(output)
+	// Prefer the override density for the same reason ScreenSize prefers the
+	// override size: it is what the emulator actually renders with.
+	match := overrideDensityPattern.FindStringSubmatch(output)
+	if len(match) != 2 {
+		match = physicalDensityPattern.FindStringSubmatch(output)
+	}
 	if len(match) != 2 {
 		return 0, fmt.Errorf("DENSITY_UNAVAILABLE: %s", strings.TrimSpace(output))
 	}

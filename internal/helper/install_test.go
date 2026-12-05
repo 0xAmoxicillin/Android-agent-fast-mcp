@@ -55,3 +55,16 @@ esac
 		t.Fatalf("expected settings delete, got:\n%s", data)
 	}
 }
+
+func TestServiceListNormalizesShorthand(t *testing.T) {
+	shorthand := "com.aam.helper/.AamAccessibilityService"
+	if got := addService(shorthand, Service); got != shorthand {
+		t.Fatalf("shorthand should not be duplicated: %q", got)
+	}
+	if got := removeService(shorthand, Service); got != "" {
+		t.Fatalf("shorthand should be removable: %q", got)
+	}
+	if got := addService("cn.other/.Svc:"+shorthand, Service); got != "cn.other/.Svc:"+shorthand {
+		t.Fatalf("normalized duplicate: %q", got)
+	}
+}

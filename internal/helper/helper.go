@@ -3,7 +3,9 @@ package helper
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -20,9 +22,30 @@ type Client struct {
 	timeout time.Duration
 }
 
+// OperationError means the helper was reachable and answered, but rejected the
+// operation (for example tap on a stale node or append to a password field).
+// It must not be treated as a transport failure, or a healthy helper would be
+// torn down and put into exponential backoff.
+type OperationError struct {
+	Message string
+}
+
+func (e *OperationError) Error() string {
+	if e.Message == "" {
+		return "helper: operation failed"
+	}
+	return "helper: " + e.Message
+}
+
+func IsOperationError(err error) bool {
+	var operationError *OperationError
+	return errors.As(err, &operationError)
+}
+
 type response struct {
 	OK    bool   `json:"ok"`
 	XML   string `json:"xml,omitempty"`
+	Image string `json:"image,omitempty"`
 	Error string `json:"error,omitempty"`
 }
 
@@ -78,10 +101,7 @@ func (c *Client) call(ctx context.Context, request map[string]any) (*response, e
 		return nil, err
 	}
 	if !reply.OK {
-		if reply.Error != "" {
-			return nil, fmt.Errorf("helper: %s", reply.Error)
-		}
-		return nil, fmt.Errorf("helper: operation failed")
+		return nil, &OperationError{Message: reply.Error}
 	}
 	return &reply, nil
 }
@@ -97,7 +117,7 @@ func (c *Client) Dump(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	if reply.XML == "" {
-		return nil, fmt.Errorf("helper: empty UI tree")
+		return nil, &OperationError{Message: "empty UI tree"}
 	}
 	return []byte(reply.XML), nil
 }
@@ -112,6 +132,21 @@ func (c *Client) Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) erro
 		"action": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": durationMS,
 	})
 	return err
+}
+
+func (c *Client) Screenshot(ctx context.Context, maxWidth int) ([]byte, error) {
+	reply, err := c.call(ctx, map[string]any{"action": "screenshot", "max_width": maxWidth})
+	if err != nil {
+		return nil, err
+	}
+	if reply.Image == "" {
+		return nil, &OperationError{Message: "empty screenshot"}
+	}
+	data, err := base64.StdEncoding.DecodeString(reply.Image)
+	if err != nil {
+		return nil, &OperationError{Message: "invalid screenshot encoding: " + err.Error()}
+	}
+	return data, nil
 }
 
 func (c *Client) SetText(ctx context.Context, text string) error {

@@ -45,7 +45,7 @@ type UIInput struct {
 	Generation       int         `json:"generation,omitempty" jsonschema:"generation returned by snapshot; required when ref is set"`
 	X                *int        `json:"x,omitempty" jsonschema:"device pixel x for coordinate tap"`
 	Y                *int        `json:"y,omitempty" jsonschema:"device pixel y for coordinate tap"`
-	Text             string      `json:"text,omitempty" jsonschema:"printable ASCII text to type"`
+	Text             string      `json:"text,omitempty" jsonschema:"text to type; Unicode is supported when the optional a11y helper is connected, printable ASCII only in pure-ADB fallback"`
 	Clear            bool        `json:"clear,omitempty" jsonschema:"clear the focused field before typing"`
 	Key              string      `json:"key,omitempty" jsonschema:"Android key name such as KEYCODE_ENTER"`
 	X1               *int        `json:"x1,omitempty" jsonschema:"swipe start x in device pixels"`
@@ -57,12 +57,14 @@ type UIInput struct {
 	Foreground       string      `json:"foreground,omitempty" jsonschema:"wait until this package is foreground"`
 	Direction        string      `json:"direction,omitempty" jsonschema:"scroll direction: up, down, left, or right"`
 	MaxElements      int         `json:"max_elements,omitempty" jsonschema:"maximum elements returned by tree snapshot"`
+	MaxWidth         int         `json:"max_width,omitempty" jsonschema:"downscale screenshot/tree fallback image to this width; 0 keeps full resolution"`
 	IncludeInvisible bool        `json:"include_invisible,omitempty"`
 	Steps            []BatchStep `json:"steps,omitempty"`
 }
 
 type ScreenInput struct {
-	Action string `json:"action,omitempty" jsonschema:"capture"`
+	Action   string `json:"action,omitempty" jsonschema:"capture"`
+	MaxWidth int    `json:"max_width,omitempty" jsonschema:"downscale the PNG to this width; 0 keeps full resolution"`
 }
 
 type LogInput struct {
@@ -183,7 +185,7 @@ func Register(server *mcp.Server, session *Session) {
 				return nil, nil, fmt.Errorf("INVALID_ARGUMENT: snapshot mode must be auto, tree, or screenshot")
 			}
 			if mode == "screenshot" {
-				capture, err := session.Capture(ctx)
+				capture, err := session.CaptureWithWidth(ctx, input.MaxWidth)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -191,7 +193,7 @@ func Register(server *mcp.Server, session *Session) {
 			}
 			output, err := session.Snapshot(ctx, input.MaxElements, input.IncludeInvisible)
 			if err != nil && isUIUnavailable(err) {
-				capture, captureErr := session.Capture(ctx)
+				capture, captureErr := session.CaptureWithWidth(ctx, input.MaxWidth)
 				if captureErr == nil {
 					return screenshotResult(capture, "screenshot_fallback", fmt.Sprintf("UI tree unavailable (%v)", err)), nil, nil
 				}
@@ -275,7 +277,7 @@ func Register(server *mcp.Server, session *Session) {
 		if input.Action != "" && input.Action != "capture" {
 			return nil, nil, fmt.Errorf("UNSUPPORTED: screen action %q", input.Action)
 		}
-		capture, err := session.Capture(ctx)
+		capture, err := session.CaptureWithWidth(ctx, input.MaxWidth)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -297,14 +299,17 @@ func Register(server *mcp.Server, session *Session) {
 
 func screenshotResult(capture *CaptureResult, mode, note string) *mcp.CallToolResult {
 	payload := map[string]any{
-		"mode":       mode,
-		"path":       capture.Path,
-		"mime":       capture.MIME,
-		"bytes":      capture.Bytes,
-		"serial":     capture.Serial,
-		"screen":     capture.Screen,
-		"generation": capture.Generation,
-		"stale":      capture.Stale,
+		"mode":         mode,
+		"path":         capture.Path,
+		"mime":         capture.MIME,
+		"bytes":        capture.Bytes,
+		"serial":       capture.Serial,
+		"screen":       capture.Screen,
+		"image_width":  capture.ImageWidth,
+		"image_height": capture.ImageHeight,
+		"source":       capture.Source,
+		"generation":   capture.Generation,
+		"stale":        capture.Stale,
 	}
 	if note != "" {
 		payload["note"] = note

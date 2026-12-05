@@ -56,7 +56,7 @@ func (s *Session) EmulatorList(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("EMULATOR_LIST_FAILED: %s", strings.TrimSpace(string(output)))
 	}
-	var avds []string
+	avds := []string{}
 	for _, line := range strings.Split(string(output), "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" {
