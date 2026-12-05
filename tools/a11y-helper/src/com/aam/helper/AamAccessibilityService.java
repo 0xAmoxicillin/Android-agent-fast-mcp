@@ -45,6 +45,7 @@ public class AamAccessibilityService extends AccessibilityService {
     private volatile ServerSocket server;
     private ExecutorService executor;
     private final Object gestureLock = new Object();
+    private volatile CountDownLatch pendingGesture;
 
     @Override
     public void onServiceConnected() {
@@ -217,9 +218,20 @@ public class AamAccessibilityService extends AccessibilityService {
     private boolean dispatch(Path path, int duration, boolean wait) {
         // AccessibilityService accepts only one active gesture. The TCP
         // executor is concurrent for independent clients, but gestures must be
-        // serialized or a second request cancels the first one.
+        // serialized. Even an async tap (wait=false) keeps a pending latch so
+        // the next gesture waits for it instead of cancelling it.
         synchronized (gestureLock) {
-            CountDownLatch completed = wait ? new CountDownLatch(1) : null;
+            CountDownLatch previous = pendingGesture;
+            if (previous != null) {
+                try {
+                    previous.await(2000, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            CountDownLatch completed = new CountDownLatch(1);
+            pendingGesture = completed;
             boolean[] success = new boolean[]{false};
             GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(path, 0, duration);
             GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
@@ -228,16 +240,22 @@ public class AamAccessibilityService extends AccessibilityService {
                 @Override
                 public void onCompleted(GestureDescription description) {
                     success[0] = true;
-                    if (completed != null) completed.countDown();
+                    completed.countDown();
+                    if (pendingGesture == completed) pendingGesture = null;
                 }
 
                 @Override
                 public void onCancelled(GestureDescription description) {
-                    if (completed != null) completed.countDown();
+                    completed.countDown();
+                    if (pendingGesture == completed) pendingGesture = null;
                 }
             }, handler);
-            if (!accepted || !wait) {
-                return accepted;
+            if (!accepted) {
+                pendingGesture = null;
+                return false;
+            }
+            if (!wait) {
+                return true;
             }
             try {
                 return completed.await(Math.max(1000, duration + 750L), TimeUnit.MILLISECONDS) && success[0];

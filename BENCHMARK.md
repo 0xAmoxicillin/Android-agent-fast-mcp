@@ -197,6 +197,6 @@ App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI �
 | key | 200 | 200 | 24.5ms | 41.8ms | 49.2ms | 332.2ms |
 | batch(5 taps) | 100 | 100 | **5.5ms** | 7.8ms | 54.2ms | 58.4ms |
 
-1000 次调用 / 1800 个内部动作，0 失败。19 个用户 App 打开 19/19、点击 19/19（其中 13 个用 ref）、12 次滑动全过；`com.android.adbkeyboard` 无启动 Activity，按预期报 `APP_LAUNCH_FAILED`。
+1000 次调用 / 1800 个内部动作，0 失败。19 个可启动用户 App 打开 19/19、点击 19/19（部分通过 UI 树 ref），另 1 个包无 launcher Activity；12 次滑动全过；`com.android.adbkeyboard` 无启动 Activity，按预期报 `APP_LAUNCH_FAILED`。
 
 > 旧数据中的“5 次 swipe batch 17ms”是异步派发耗时，不代表手势完成；现在 helper 默认等待 `onCompleted`，5 次 300ms swipe 约 1.6s，这是正确的物理耗时。

@@ -44,7 +44,7 @@ A ref tap on “网络和互联网” in Android Settings jumps to the next page
 
 ## Benchmarks
 
-- 19/19 user apps opened and clicked (17/19 via UI-tree refs), then `app.stop`.
+- 19/19 launchable user apps opened and clicked (partly via UI-tree refs), then `app.stop`.
 - 1000 MCP calls / 1800 internal actions: **0 failures**.
 - tap p50 **2.2ms**, tree p50 **50.8ms**, batch(5 taps) p50 **5.6ms**.
 
