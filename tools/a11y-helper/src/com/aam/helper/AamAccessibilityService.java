@@ -44,6 +44,7 @@ public class AamAccessibilityService extends AccessibilityService {
     private volatile boolean running;
     private volatile ServerSocket server;
     private ExecutorService executor;
+    private final Object gestureLock = new Object();
 
     @Override
     public void onServiceConnected() {
@@ -214,31 +215,36 @@ public class AamAccessibilityService extends AccessibilityService {
     }
 
     private boolean dispatch(Path path, int duration, boolean wait) {
-        CountDownLatch completed = wait ? new CountDownLatch(1) : null;
-        boolean[] success = new boolean[]{false};
-        GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(path, 0, duration);
-        GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
-        Handler handler = new Handler(Looper.getMainLooper());
-        boolean accepted = dispatchGesture(gesture, new GestureResultCallback() {
-            @Override
-            public void onCompleted(GestureDescription description) {
-                success[0] = true;
-                if (completed != null) completed.countDown();
-            }
+        // AccessibilityService accepts only one active gesture. The TCP
+        // executor is concurrent for independent clients, but gestures must be
+        // serialized or a second request cancels the first one.
+        synchronized (gestureLock) {
+            CountDownLatch completed = wait ? new CountDownLatch(1) : null;
+            boolean[] success = new boolean[]{false};
+            GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(path, 0, duration);
+            GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
+            Handler handler = new Handler(Looper.getMainLooper());
+            boolean accepted = dispatchGesture(gesture, new GestureResultCallback() {
+                @Override
+                public void onCompleted(GestureDescription description) {
+                    success[0] = true;
+                    if (completed != null) completed.countDown();
+                }
 
-            @Override
-            public void onCancelled(GestureDescription description) {
-                if (completed != null) completed.countDown();
+                @Override
+                public void onCancelled(GestureDescription description) {
+                    if (completed != null) completed.countDown();
+                }
+            }, handler);
+            if (!accepted || !wait) {
+                return accepted;
             }
-        }, handler);
-        if (!accepted || !wait) {
-            return accepted;
-        }
-        try {
-            return completed.await(Math.max(1000, duration + 750L), TimeUnit.MILLISECONDS) && success[0];
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
+            try {
+                return completed.await(Math.max(1000, duration + 750L), TimeUnit.MILLISECONDS) && success[0];
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
         }
     }
 
