@@ -49,7 +49,7 @@ func main() {
 	if *a11yPort > 0 {
 		args = append(args, "--a11y-port", fmt.Sprintf("%d", *a11yPort))
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "aam-bench", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "aam-bench", Version: "0.2.0"}, nil)
 	session, err := client.Connect(ctx, &mcp.CommandTransport{
 		Command: exec.Command(*mcpBinary, args...),
 	}, nil)

@@ -60,11 +60,11 @@
 | 冷启动 initialize | **39ms** | 41ms | 2436ms |
 | tree p50 | **52.5ms** | 失败 | 174.8ms |
 | tap p50 | **2.3ms** | 31.1ms | 25.6ms |
-| screenshot p50 | 304ms | 1198ms | **170ms** |
+| screenshot p50 | 1–4s | 1198ms | **170ms** |
 | batch 5 taps p50 | 218ms | 152ms | **130ms** |
 | swipe 300ms p50 | **307ms** | 350ms | 1038ms |
 
-AAM 的 tree/tap/batch 走 a11y helper；截图也走 helper 的 `takeScreenshot`。mobile-mcp 截图更快是因为设备端 `mobilecli`；AAM 不引入额外常驻进程。详见 `BENCHMARK.md`。
+AAM 的 tree/tap/batch 走 a11y helper；截图会尝试 helper，但 MuMu 黑帧时回退 ADB，约 1–4s。mobile-mcp 截图更快是因为设备端 `mobilecli`；AAM 不引入额外常驻进程。详见 `BENCHMARK.md`。
 
 **可选 a11y helper（2026-12-04 原型）**：对没有 `uiautomator` 的 MuMu，可以显式安装 `tools/a11y-helper` 的无障碍 helper APK，并通过 `--a11y-port 27183` 启用。实测 MuMu 上 `ui.snapshot mode=tree` 热态 10–62ms（p50 约 26–53ms），ref tap 约 7ms；首次调用含 adb forward/连接约 270ms。该能力默认关闭，未安装/失败时自动回退纯 ADB；它不是 v1 的必需依赖。
 
@@ -116,4 +116,4 @@ AAM 的 tree/tap/batch 走 a11y helper；截图也走 helper 的 `takeScreenshot
 
 只有完成这组同机对比，才能把“更优秀”从工程判断升级为可复现的市场结论。当前状态应表述为：
 
-> AAM 在同一台 MuMu 上 tree/tap 领先 mobile-mcp 与 adb-mcp；batch 因串行手势慢于 mobile-mcp；截图与 mobile-mcp 接近；工具面最小。
+> AAM 在同一台 MuMu 上 tree/tap 领先 mobile-mcp 与 adb-mcp；batch 因串行手势慢于 mobile-mcp；截图因 helper 黑帧回退 ADB，约 1–4s；工具面最小。

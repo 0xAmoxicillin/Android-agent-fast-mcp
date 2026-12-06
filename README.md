@@ -32,7 +32,7 @@ Emulator (AVD / MuMu / LDPlayer)
 - 7 个工具：`session` / `device` / `emulator` / `app` / `ui` / `screen` / `log`
 - 默认纯 ADB；MuMu 没 `uiautomator` 时可显式启用 a11y helper
 - 优先 tree + ref；截图只是 fallback / 视觉证据
-- 热路径实测：tap **2–3ms**，tree **50–66ms**，5 taps batch **~218ms** (serialized gestures)，helper screenshot **150–390ms**
+- 热路径实测：tap **2–3ms**，tree **50–66ms**，5 taps batch **~218ms** (serialized gestures)，MuMu screenshot **1–4s** (helper black-frame fallback to ADB)
 
 ## 为什么做这个
 
@@ -52,7 +52,7 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 |---|---|
 | **工具面极小** | 7 个顶层工具：`session/device/emulator/app/ui/screen/log`，用 action 枚举展开 |
 | **点击快** | 纯 ADB `ui.tap` p50 约 **21–38ms**；a11y helper p50 约 **5ms** |
-| **观察快** | AAM tree 热态 p50 **50ms**；helper screenshot p50 **150–390ms**；AVD uiautomator 约 **2s** |
+| **观察快** | AAM tree 热态 p50 **50ms**；MuMu screenshot **1–4s**（黑帧回退 ADB）；AVD uiautomator 约 **2s** |
 | **MuMu 可用** | 没有 `uiautomator` 也能用：可选 a11y helper 提供 UI 树/手势/截图，失败自动回退纯 ADB |
 | **批量执行** | 5 次坐标 tap batch p50 **~218ms**（一次 MCP 往返；手势串行，单次 tap 仍 2–3ms） |
 | **陈旧 ref 不静默误点** | generation + dirty + batch mutation tracking + 30s snapshot TTL，旧 ref 返回 `STALE_REF` |
@@ -60,7 +60,7 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | **默认安全** | 仅模拟器、纯 ADB 默认、install 默认关闭、wipe/helper 需显式能力 |
 | **不重的边界** | 不把 JADX/Frida/Burp/Ghidra 塞进 MCP；它们作为 sidecar/CLI |
 
-> 2026-12-05 已完成同一台 MuMu 上的三方同机实测（AAM / mobile-mcp / adb-mcp）；AAM 在 tree、tap 上领先；batch 因串行手势约 218ms，慢于 mobile-mcp 的 130ms；截图与 mobile-mcp 接近。详细数据见 [BENCHMARK.md](BENCHMARK.md) 与 [COMPARISON.md](COMPARISON.md)。
+> 2026-12-05 已完成同一台 MuMu 上的三方同机实测（AAM / mobile-mcp / adb-mcp）；AAM 在 tree、tap 上领先；batch 因串行手势约 218ms，慢于 mobile-mcp 的 130ms；MuMu 截图因 helper 黑帧回退约 1–4s，mobile-mcp 更快。详细数据见 [BENCHMARK.md](BENCHMARK.md) 与 [COMPARISON.md](COMPARISON.md)。
 
 ## 压力测试（2026-12-05）
 
@@ -79,6 +79,8 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | 每个 App 后清理 | 已执行 `app.stop` |
 
 [![Stress contact sheet](docs/assets/stress-contact-sheet.jpg)](docs/assets/stress-contact-sheet.jpg)
+
+> 接触表和 GIF 展示 12 个非企业示例 App；完整回归仍覆盖 19 个可启动 App，并排除不适合公开的企业样本。
 
 - [Stress apps GIF](docs/assets/stress-apps.gif)
 - [Stress swipes GIF](docs/assets/stress-swipes.gif)
@@ -112,6 +114,8 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 
 [![App contact sheet](docs/assets/app-contact-sheet.jpg)](docs/assets/app-contact-sheet.jpg)
 
+> 示例接触表使用非企业 App 样本；完整测试结果见上方 19-App 回归。
+
 - [Apps GIF](docs/assets/apps.gif)
 - [Human-like swipes GIF](docs/assets/swipes.gif)
 
@@ -122,7 +126,7 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | 操作 | AVD | MuMu |
 |---|---:|---:|
 | `ui.tap` 坐标点击 p50 | **21ms** | **33ms**（纯 ADB）/ **2.3ms**（helper） |
-| `ui.snapshot mode=screenshot` p50 | **288ms** | **304ms**（helper，冷启动长尾）；热态 **150–390ms** |
+| `ui.snapshot mode=screenshot` p50 | **288ms** | **1–4s**（helper 黑帧时回退 ADB） |
 | `ui.snapshot mode=tree` p50 | ~2.0s（uiautomator） | **50ms**（helper） |
 | `ui.swipe` 300ms | — | **307ms**（等待手势完成） |
 | 5 次坐标 tap batch p50 | **403ms（历史 AVD）** | **~218ms**（helper） |
@@ -134,13 +138,13 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | 冷启动 initialize | **39ms** | 41ms | 2436ms |
 | tree p50 | **52.5ms** | 失败（MuMu 无 `uiautomator`） | 174.8ms |
 | tap p50 | **2.3ms** | 31.1ms | 25.6ms |
-| screenshot p50 | 304ms | 1198ms | **170ms** |
+| screenshot p50 | 1–4s | 1198ms | **170ms** |
 | batch 5 taps p50 | 218ms | 152ms | **130ms** |
 | swipe 300ms p50 | **307ms** | 350ms | 1038ms |
 
-结论：**AAM 在 tree、tap 上明显领先；batch 因串行手势约 218ms，慢于 mobile-mcp 的 130ms；截图与 mobile-mcp 接近（后者有设备端 mobilecli）；adb-mcp 在 MuMu 上拿不到 UI 树。** 详细方法与环境见 [BENCHMARK.md](BENCHMARK.md)。
+结论：**AAM 在 tree、tap 上明显领先；batch 因串行手势约 218ms，慢于 mobile-mcp 的 130ms；截图因 helper 黑帧回退 ADB，约 1–4s；mobile-mcp 有设备端 mobilecli，约 170ms；adb-mcp 在 MuMu 上拿不到 UI 树。** 详细方法与环境见 [BENCHMARK.md](BENCHMARK.md)。
 
-关键结论：**能走 tree 就优先走 tree**。MuMu 安装可选 helper 后 tree 热路径约 50ms，helper screenshot 热态约 150–390ms；AVD 的 `uiautomator` tree 约 2s，这是平台成本。截图只在 tree 不可用、自绘/WebView/游戏内容或需要视觉证据时使用。
+关键结论：**能走 tree 就优先走 tree**。MuMu 安装可选 helper 后 tree 热路径约 50ms，screenshot 在 helper 黑帧时回退 ADB，约 1–4s；AVD 的 `uiautomator` tree 约 2s，这是平台成本。截图只在 tree 不可用、自绘/WebView/游戏内容或需要视觉证据时使用。
 
 ## 它是怎么工作的
 
@@ -246,7 +250,7 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 - batch 的 swipe 也走 helper，且 helper 会等待手势完成；`generation=0` 在 batch 内表示“用最近一次 snapshot”。
 - helper 接管 `foreground` 和 `back/home/recents` 全局动作；旧版 helper 返回 unknown action 时会平滑回退 ADB。
 - `snapshot` 默认过滤 `com.android.systemui` 噪声；需要时传 `include_system_ui=true`。
-- 截图优先走 helper 的 `takeScreenshot`，可用 `max_width` 下采样；helper 不可用时回退 `screencap -p`。
+- 截图优先尝试 helper 的 `takeScreenshot`，可用 `max_width` 下采样；MuMu 的 helper 黑帧会被检测并回退 `screencap -p`。
 - 本机 `--a11y-port` 被占用时会自动分配私有 loopback 端口，`session.status` 返回实际 `a11y_host_port`。
 - MCP 启动时可选启用 `adb host:track-devices` 长连接，常规设备列表和 serial 复核不再每 5 秒 fork `adb devices -l`。
 - 连续大量 App 后如果 Android 杀掉 helper 进程，`aam-helper enable` 会先启动 launcher 清除 stopped 状态再重新绑定；锁屏状态下需先解锁。

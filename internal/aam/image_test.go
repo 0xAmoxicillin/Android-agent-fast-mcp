@@ -38,3 +38,27 @@ func TestResizePNGDownscalesAndKeepsSmallImages(t *testing.T) {
 		t.Fatalf("small image should be unchanged: %v %dx%d", err, width, height)
 	}
 }
+
+func TestNearlyBlackPNG(t *testing.T) {
+	black := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, black); err != nil {
+		t.Fatal(err)
+	}
+	if !isNearlyBlackPNG(encoded.Bytes()) {
+		t.Fatal("empty black image should be detected")
+	}
+	white := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			white.Set(x, y, color.White)
+		}
+	}
+	encoded.Reset()
+	if err := png.Encode(&encoded, white); err != nil {
+		t.Fatal(err)
+	}
+	if isNearlyBlackPNG(encoded.Bytes()) {
+		t.Fatal("white image must not be black")
+	}
+}

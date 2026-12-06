@@ -1644,7 +1644,14 @@ func (s *Session) CaptureWithWidth(ctx context.Context, maxWidth int) (*CaptureR
 	source := "adb"
 	if helperErr == nil {
 		data, err = helperClient.Screenshot(ctx, maxWidth)
-		if err == nil {
+		if err == nil && isNearlyBlackPNG(data) {
+			// Some emulators return a black HardwareBuffer from
+			// AccessibilityService.takeScreenshot even while the display is
+			// on. Do not ship a misleading black screenshot; fall back to
+			// screencap, which reads the real frame.
+			data = nil
+			source = "adb"
+		} else if err == nil {
 			source = "a11y"
 		} else if ctx.Err() != nil {
 			return nil, fmt.Errorf("CANCELLED: %w", ctx.Err())

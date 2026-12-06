@@ -18,6 +18,28 @@ func pngDimensions(data []byte) (int, int) {
 	return config.Width, config.Height
 }
 
+func isNearlyBlackPNG(data []byte) bool {
+	imageData, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return false
+	}
+	bounds := imageData.Bounds()
+	if bounds.Dx() == 0 || bounds.Dy() == 0 {
+		return true
+	}
+	dark, total := 0, 0
+	for y := bounds.Min.Y; y < bounds.Max.Y; y += 8 {
+		for x := bounds.Min.X; x < bounds.Max.X; x += 8 {
+			r, g, b, _ := imageData.At(x, y).RGBA()
+			total++
+			if r>>8 < 12 && g>>8 < 12 && b>>8 < 12 {
+				dark++
+			}
+		}
+	}
+	return total > 0 && dark*100/total >= 99
+}
+
 func resizePNG(data []byte, maxWidth int) ([]byte, int, int, error) {
 	if maxWidth <= 0 {
 		return data, 0, 0, nil
