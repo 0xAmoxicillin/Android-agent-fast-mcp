@@ -8,6 +8,8 @@ that do not ship `uiautomator` (for example MuMu). It uses an
 - `tap`   -> gesture dispatch by coordinates
 - `swipe` -> gesture dispatch (waits for gesture completion)
 - `screenshot` -> Android 11+ screenshot API, with optional `max_width`
+- `foreground` -> active package name (<1ms fast path for app.foreground/wait)
+- `global_action` -> back/home/recents via performGlobalAction
 - `text`  -> replace the focused editable field (`ACTION_SET_TEXT`)
 - `append` -> append to a non-password focused field
 - `ping`

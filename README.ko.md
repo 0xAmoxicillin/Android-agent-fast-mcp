@@ -46,7 +46,7 @@ Android 설정에서 “网络和互联网” 항목을 ref tap으로 눌러 다
 
 - 사용자 앱 19개 전부 실행 및 클릭 성공(17개는 UI 트리 ref 사용), 이후 `app.stop`.
 - MCP 호출 1000회 / 내부 동작 1800회: **실패 0건**.
-- tap p50 **2.2ms**, tree p50 **50.8ms**, batch(5 taps) p50 **5.6ms**.
+- tap p50 **2.2ms**, tree p50 **50.8ms**, batch(5 taps) p50 **218ms**.
 
 자세한 내용은 [중문 README](README.md), [BENCHMARK.md](BENCHMARK.md), [COMPARISON.md](COMPARISON.md) 참고.
 

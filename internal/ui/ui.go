@@ -61,14 +61,14 @@ type Document struct {
 
 var boundsPattern = regexp.MustCompile(`^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$`)
 
-func Parse(data []byte, generation, maxElements int, includeInvisible bool) (*Snapshot, error) {
+func Parse(data []byte, generation, maxElements int, includeInvisible, includeSystemUI bool) (*Snapshot, error) {
 	var root Document
 	if err := xml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("UI_XML_INVALID: %w", err)
 	}
 	elements := make([]Element, 0, 64)
 	for _, node := range root.Nodes {
-		walk(node, &elements, includeInvisible)
+		walk(node, &elements, includeInvisible, includeSystemUI)
 	}
 
 	truncated := false
@@ -104,7 +104,7 @@ func Parse(data []byte, generation, maxElements int, includeInvisible bool) (*Sn
 	return &Snapshot{Generation: generation, Elements: elements, Truncated: truncated}, nil
 }
 
-func walk(node Node, elements *[]Element, includeInvisible bool) {
+func walk(node Node, elements *[]Element, includeInvisible, includeSystemUI bool) {
 	bounds, hasBounds := parseBounds(node.Bounds)
 	visible := attrBool(node.Visible, true)
 	clickable := attrBool(node.Clickable, false)
@@ -117,7 +117,8 @@ func walk(node Node, elements *[]Element, includeInvisible bool) {
 
 	interesting := clickable || scrollable || focused || checkable || checked || selected ||
 		node.Text != "" || node.Desc != "" || node.ResourceID != ""
-	if hasBounds && (includeInvisible || visible) && interesting {
+	if hasBounds && (includeInvisible || visible) && interesting &&
+		(includeSystemUI || node.Package != "com.android.systemui") {
 		*elements = append(*elements, Element{
 			Role:       role(node.Class),
 			Package:    node.Package,
@@ -136,7 +137,7 @@ func walk(node Node, elements *[]Element, includeInvisible bool) {
 	}
 
 	for _, child := range node.Children {
-		walk(child, elements, includeInvisible)
+		walk(child, elements, includeInvisible, includeSystemUI)
 	}
 }
 

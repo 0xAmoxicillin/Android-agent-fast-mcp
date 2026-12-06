@@ -32,7 +32,7 @@ Emulator (AVD / MuMu / LDPlayer)
 - 7 个工具：`session` / `device` / `emulator` / `app` / `ui` / `screen` / `log`
 - 默认纯 ADB；MuMu 没 `uiautomator` 时可显式启用 a11y helper
 - 优先 tree + ref；截图只是 fallback / 视觉证据
-- 热路径实测：tap **2–3ms**，tree **50–66ms**，batch 5 taps **6–12ms**，helper screenshot **150–390ms**
+- 热路径实测：tap **2–3ms**，tree **50–66ms**，5 taps batch **~218ms** (serialized gestures)，helper screenshot **150–390ms**
 
 ## 为什么做这个
 
@@ -54,13 +54,13 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | **点击快** | 纯 ADB `ui.tap` p50 约 **21–38ms**；a11y helper p50 约 **5ms** |
 | **观察快** | AAM tree 热态 p50 **50ms**；helper screenshot p50 **150–390ms**；AVD uiautomator 约 **2s** |
 | **MuMu 可用** | 没有 `uiautomator` 也能用：可选 a11y helper 提供 UI 树/手势/截图，失败自动回退纯 ADB |
-| **批量执行** | 5 次坐标 tap batch p50 **5.5–11.7ms**（helper） |
+| **批量执行** | 5 次坐标 tap batch p50 **~218ms**（一次 MCP 往返；手势串行，单次 tap 仍 2–3ms） |
 | **陈旧 ref 不静默误点** | generation + dirty + batch mutation tracking + 30s snapshot TTL，旧 ref 返回 `STALE_REF` |
 | **稳定兜底** | 每个动作独立超时、设备身份校验、helper 指数退避、多模拟器端口分配、ADB/helper 自动回退 |
 | **默认安全** | 仅模拟器、纯 ADB 默认、install 默认关闭、wipe/helper 需显式能力 |
 | **不重的边界** | 不把 JADX/Frida/Burp/Ghidra 塞进 MCP；它们作为 sidecar/CLI |
 
-> 2026-12-05 已完成同一台 MuMu 上的三方同机实测（AAM / mobile-mcp / adb-mcp）；AAM 在 tree、tap、batch 上领先，截图与 mobile-mcp 接近。详细数据见 [BENCHMARK.md](BENCHMARK.md) 与 [COMPARISON.md](COMPARISON.md)。
+> 2026-12-05 已完成同一台 MuMu 上的三方同机实测（AAM / mobile-mcp / adb-mcp）；AAM 在 tree、tap 上领先；batch 因串行手势约 218ms，慢于 mobile-mcp 的 130ms；截图与 mobile-mcp 接近。详细数据见 [BENCHMARK.md](BENCHMARK.md) 与 [COMPARISON.md](COMPARISON.md)。
 
 ## 压力测试（2026-12-05）
 
@@ -90,7 +90,7 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | tap | 400 | 400 | **2.2ms** | 3.7ms | 8.9ms | 66.2ms |
 | tree snapshot | 300 | 300 | **50.4ms** | 58.4ms | 94.9ms | 276.2ms |
 | keyevent | 200 | 200 | 24.5ms | 41.8ms | 49.2ms | 332.2ms |
-| batch(5 taps) | 100 | 100 | **5.5ms** | 7.8ms | 54.2ms | 58.4ms |
+| batch(5 taps) | 100 | 100 | **218ms** | 225ms | 382ms | 382ms |
 
 总计 1000 次 MCP 调用 / 1800 个内部动作，**0 失败**（2026-12-05 最终构建复跑）。
 
@@ -125,7 +125,7 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | `ui.snapshot mode=screenshot` p50 | **288ms** | **304ms**（helper，冷启动长尾）；热态 **150–390ms** |
 | `ui.snapshot mode=tree` p50 | ~2.0s（uiautomator） | **50ms**（helper） |
 | `ui.swipe` 300ms | — | **307ms**（等待手势完成） |
-| 5 次坐标 tap batch p50 | **403ms（历史 AVD）** | **5.5–11.7ms**（helper） |
+| 5 次坐标 tap batch p50 | **403ms（历史 AVD）** | **~218ms**（helper） |
 
 同机竞品（同一台 MuMu、同一页面、完整 MCP 往返；2026-12-05）：
 
@@ -135,10 +135,10 @@ Android Agent Fast MCP（AAM）只做一件事：**把 Agent 的意图，用尽�
 | tree p50 | **52.5ms** | 失败（MuMu 无 `uiautomator`） | 174.8ms |
 | tap p50 | **2.3ms** | 31.1ms | 25.6ms |
 | screenshot p50 | 304ms | 1198ms | **170ms** |
-| batch 5 taps p50 | **11.7ms** | 152ms | 130ms |
+| batch 5 taps p50 | 218ms | 152ms | **130ms** |
 | swipe 300ms p50 | **307ms** | 350ms | 1038ms |
 
-结论：**AAM 在 tree、tap、batch 上明显领先；截图与 mobile-mcp 接近（后者有设备端 mobilecli）；adb-mcp 在 MuMu 上拿不到 UI 树。** 详细方法与环境见 [BENCHMARK.md](BENCHMARK.md)。
+结论：**AAM 在 tree、tap 上明显领先；batch 因串行手势约 218ms，慢于 mobile-mcp 的 130ms；截图与 mobile-mcp 接近（后者有设备端 mobilecli）；adb-mcp 在 MuMu 上拿不到 UI 树。** 详细方法与环境见 [BENCHMARK.md](BENCHMARK.md)。
 
 关键结论：**能走 tree 就优先走 tree**。MuMu 安装可选 helper 后 tree 热路径约 50ms，helper screenshot 热态约 150–390ms；AVD 的 `uiautomator` tree 约 2s，这是平台成本。截图只在 tree 不可用、自绘/WebView/游戏内容或需要视觉证据时使用。
 
@@ -244,7 +244,11 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 - 请求取消/超时不会误杀健康的 a11y helper；只有真实的 helper 调用失败才进入退避。
 - Unicode 输入在有 helper 时走 `ACTION_SET_TEXT` / append；纯 ADB 模式仍只支持 printable ASCII。
 - batch 的 swipe 也走 helper，且 helper 会等待手势完成；`generation=0` 在 batch 内表示“用最近一次 snapshot”。
+- helper 接管 `foreground` 和 `back/home/recents` 全局动作；旧版 helper 返回 unknown action 时会平滑回退 ADB。
+- `snapshot` 默认过滤 `com.android.systemui` 噪声；需要时传 `include_system_ui=true`。
 - 截图优先走 helper 的 `takeScreenshot`，可用 `max_width` 下采样；helper 不可用时回退 `screencap -p`。
+- 本机 `--a11y-port` 被占用时会自动分配私有 loopback 端口，`session.status` 返回实际 `a11y_host_port`。
+- MCP 启动时可选启用 `adb host:track-devices` 长连接，常规设备列表和 serial 复核不再每 5 秒 fork `adb devices -l`。
 - 连续大量 App 后如果 Android 杀掉 helper 进程，`aam-helper enable` 会先启动 launcher 清除 stopped 状态再重新绑定；锁屏状态下需先解锁。
 - MuMu 连续拉起大量 App 后请及时 `app.stop`，否则设备侧 `dumpsys` / `uiautomator` 会被系统负载拖到超时。
 
@@ -255,8 +259,8 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 | `session` | `status`, `reset` |
 | `device` | `list`, `select`, `connect`, `autoconnect`, `disconnect`, `info` |
 | `emulator` | `list`, `start`, `stop`, `wait` |
-| `app` | `list`, `info`, `install`, `launch`, `stop`, `foreground` |
-| `ui` | `snapshot`, `tap`, `type`, `key`, `swipe`, `scroll`, `wait`, `batch`（snapshot 支持 `max_width`） |
+| `app` | `list`, `info`, `install`, `launch`（可选 `activity`）, `stop`, `foreground` |
+| `ui` | `snapshot`, `tap`, `type`（支持 `ref`）, `key`, `swipe`, `scroll`, `wait`（`text`/`resource_id`/`gone_text`）, `batch` |
 | `screen` | `capture` |
 | `log` | `tail`, `crash` |
 
@@ -264,6 +268,9 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 
 - `mode=tree`（首选）：元素 ref + generation，适合精确点击；MuMu 上走 helper（热态约 50ms），AVD 上走 uiautomator（约 2s）。
 - `mode=screenshot`：PNG + `screen/generation/stale/bytes/image_width/image_height/source` 元数据；`max_width` 可下采样，只在 tree 不可用、自绘/WebView/游戏内容或需要视觉证据时使用。
+- `include_system_ui=true` 会保留状态栏/时钟/通知等 `com.android.systemui` 节点；默认过滤。
+- `ui.type` 可传 `ref` + `generation` 先聚焦目标元素再输入，降低多栏表单串框风险。
+- `ui.wait` 可用 `text`、`resource_id`、`gone_text` 轮询 UI，超时返回 `TIMEOUT`。
 - `mode=auto`（默认）：能走 tree 就走 tree，不能才走 screenshot。
 
 ## 安全边界
@@ -283,7 +290,7 @@ go test -count=1 -race ./...
 go vet ./...
 ```
 
-当前覆盖率：`aam 27.8% / adb 59.7% / config 64.0% / helper 47.3% / ui 83.1%`。新增了 helper 业务错误保活、并发连接、空树回退、checked/selected、优先级裁剪、IPv6 loopback、ADB cancel、截图缩放等回归测试；真实 AVD/MuMu 的 start/stop/ref tap/screenshot/batch/全 App 演示都实际跑过。
+当前覆盖率：`aam 32.2% / adb 63.8% / config 64.0% / helper 48.5% / ui 83.1%`。新增了 helper 业务错误保活、并发连接、空树回退、checked/selected、优先级裁剪、IPv6 loopback、ADB cancel、截图缩放等回归测试；真实 AVD/MuMu 的 start/stop/ref tap/screenshot/batch/全 App 演示都实际跑过。
 
 ## 已知限制
 
@@ -291,7 +298,7 @@ go vet ./...
 - MuMu 连续拉起大量 App 且不清理后台时，系统负载会把 `dumpsys` / `uiautomator` 拖到 15s 超时，极端情况下 ADB 端口或 helper 进程会挂死。批量测试请每个 App 后 `app.stop`；helper 掉线先 `aam-helper enable`，仍不行再重启 MuMu（AAM 会自动识别新的 loopback 端口）。锁屏时无障碍服务不会绑定，需先解锁。
 - 部分 Android 13+ AVD 对 sideload 无障碍服务有 restricted settings 限制；此时自动回退 `uiautomator`。
 - v1 不接真机；真机需要显式 allowlist/能力开关后再启用。
-- 竞品同机 benchmark 已完成 AAM / mobile-mcp / adb-mcp；Badger 仍未完成同机测试。AAM 在 tree/tap/batch 领先，截图略慢于 mobile-mcp，不宣称所有维度全面领先。
+- 竞品同机 benchmark 已完成 AAM / mobile-mcp / adb-mcp；Badger 仍未完成同机测试。AAM 在 tree/tap 领先，batch 因串行手势慢于 mobile-mcp，截图略慢于 mobile-mcp，不宣称所有维度全面领先。
 - `ui.type` 的输入能力分两档：**纯 ADB 模式只支持可打印 ASCII**（`a-z A-Z 0-9` 和常见符号），因为 Android `input text` 本身不支持中文/emoji；**启用 a11y helper 后已支持任意 Unicode**（中文、日文、韩文、emoji 等），走 `ACTION_SET_TEXT` / append。本条只限制纯 ADB 回退模式，不是全局限制。
 
 ## 文档

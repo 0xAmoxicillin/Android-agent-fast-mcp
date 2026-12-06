@@ -43,10 +43,11 @@ func IsOperationError(err error) bool {
 }
 
 type response struct {
-	OK    bool   `json:"ok"`
-	XML   string `json:"xml,omitempty"`
-	Image string `json:"image,omitempty"`
-	Error string `json:"error,omitempty"`
+	OK      bool   `json:"ok"`
+	XML     string `json:"xml,omitempty"`
+	Image   string `json:"image,omitempty"`
+	Package string `json:"package,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 func Dial(ctx context.Context, address string, timeout time.Duration) (*Client, error) {
@@ -147,6 +148,22 @@ func (c *Client) Screenshot(ctx context.Context, maxWidth int) ([]byte, error) {
 		return nil, &OperationError{Message: "invalid screenshot encoding: " + err.Error()}
 	}
 	return data, nil
+}
+
+func (c *Client) Foreground(ctx context.Context) (string, error) {
+	reply, err := c.call(ctx, map[string]any{"action": "foreground"})
+	if err != nil {
+		return "", err
+	}
+	if reply.Package == "" {
+		return "", &OperationError{Message: "foreground package is empty"}
+	}
+	return reply.Package, nil
+}
+
+func (c *Client) GlobalAction(ctx context.Context, name string) error {
+	_, err := c.call(ctx, map[string]any{"action": "global_action", "name": name})
+	return err
 }
 
 func (c *Client) SetText(ctx context.Context, text string) error {

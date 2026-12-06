@@ -32,6 +32,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -45,7 +46,17 @@ public class AamAccessibilityService extends AccessibilityService {
     private volatile ServerSocket server;
     private ExecutorService executor;
     private final Object gestureLock = new Object();
-    private volatile CountDownLatch pendingGesture;
+    private final AtomicReference<PendingGesture> pendingGesture = new AtomicReference<>();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private static final class PendingGesture {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final int duration;
+
+        PendingGesture(int duration) {
+            this.duration = duration;
+        }
+    }
 
     @Override
     public void onServiceConnected() {
@@ -127,6 +138,17 @@ public class AamAccessibilityService extends AccessibilityService {
                                 (float) request.optDouble("x1"), (float) request.optDouble("y1"),
                                 (float) request.optDouble("x2"), (float) request.optDouble("y2"),
                                 request.optInt("duration_ms", 300), wait));
+                    } else if ("foreground".equals(action)) {
+                        String packageName = foregroundPackage();
+                        if (packageName == null) {
+                            response.put("ok", false);
+                            response.put("error", "foreground package is unavailable");
+                        } else {
+                            response.put("ok", true);
+                            response.put("package", packageName);
+                        }
+                    } else if ("global_action".equals(action)) {
+                        response.put("ok", globalAction(request.optString("name", "")));
                     } else if ("screenshot".equals(action)) {
                         String image = screenshot(request.optInt("max_width", 0));
                         if (image == null) {
@@ -218,47 +240,48 @@ public class AamAccessibilityService extends AccessibilityService {
     private boolean dispatch(Path path, int duration, boolean wait) {
         // AccessibilityService accepts only one active gesture. The TCP
         // executor is concurrent for independent clients, but gestures must be
-        // serialized. Even an async tap (wait=false) keeps a pending latch so
+        // serialized. Even an async tap (wait=false) keeps a pending token so
         // the next gesture waits for it instead of cancelling it.
         synchronized (gestureLock) {
-            CountDownLatch previous = pendingGesture;
+            PendingGesture previous = pendingGesture.get();
             if (previous != null) {
                 try {
-                    previous.await(2000, TimeUnit.MILLISECONDS);
+                    // Wait for the previous gesture's own duration plus margin;
+                    // a fixed 2s cap would cut off long swipes.
+                    previous.latch.await(Math.max(1000, previous.duration + 1000L), TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return false;
                 }
             }
-            CountDownLatch completed = new CountDownLatch(1);
-            pendingGesture = completed;
+            PendingGesture current = new PendingGesture(duration);
+            pendingGesture.set(current);
             boolean[] success = new boolean[]{false};
             GestureDescription.StrokeDescription stroke = new GestureDescription.StrokeDescription(path, 0, duration);
             GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
-            Handler handler = new Handler(Looper.getMainLooper());
             boolean accepted = dispatchGesture(gesture, new GestureResultCallback() {
                 @Override
                 public void onCompleted(GestureDescription description) {
                     success[0] = true;
-                    completed.countDown();
-                    if (pendingGesture == completed) pendingGesture = null;
+                    current.latch.countDown();
+                    pendingGesture.compareAndSet(current, null);
                 }
 
                 @Override
                 public void onCancelled(GestureDescription description) {
-                    completed.countDown();
-                    if (pendingGesture == completed) pendingGesture = null;
+                    current.latch.countDown();
+                    pendingGesture.compareAndSet(current, null);
                 }
-            }, handler);
+            }, mainHandler);
             if (!accepted) {
-                pendingGesture = null;
+                pendingGesture.compareAndSet(current, null);
                 return false;
             }
             if (!wait) {
                 return true;
             }
             try {
-                return completed.await(Math.max(1000, duration + 750L), TimeUnit.MILLISECONDS) && success[0];
+                return current.latch.await(Math.max(1000, duration + 750L), TimeUnit.MILLISECONDS) && success[0];
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -333,10 +356,10 @@ public class AamAccessibilityService extends AccessibilityService {
         AccessibilityNodeInfo focused = focusedInput();
         if (focused == null) return false;
         try {
-            if (Build.VERSION.SDK_INT >= 26 && focused.isPassword()) {
+            if (focused.isPassword()) {
                 return false;
             }
-            CharSequence current = focused.isShowingHintText() ? "" : focused.getText();
+            CharSequence current = (Build.VERSION.SDK_INT >= 26 && focused.isShowingHintText()) ? "" : focused.getText();
             String combined = (current == null ? "" : current.toString()) + text;
             Bundle arguments = new Bundle();
             arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined);
@@ -344,6 +367,53 @@ public class AamAccessibilityService extends AccessibilityService {
         } finally {
             focused.recycle();
         }
+    }
+
+    private String foregroundPackage() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root != null) {
+            try {
+                CharSequence packageName = root.getPackageName();
+                if (packageName != null && packageName.length() > 0) {
+                    return packageName.toString();
+                }
+            } finally {
+                root.recycle();
+            }
+        }
+        List<AccessibilityWindowInfo> windows = getWindows();
+        if (windows != null) {
+            for (AccessibilityWindowInfo window : windows) {
+                try {
+                    if (!window.isActive()) continue;
+                    AccessibilityNodeInfo windowRoot = window.getRoot();
+                    if (windowRoot != null) {
+                        try {
+                            CharSequence packageName = windowRoot.getPackageName();
+                            if (packageName != null && packageName.length() > 0) {
+                                return packageName.toString();
+                            }
+                        } finally {
+                            windowRoot.recycle();
+                        }
+                    }
+                } finally {
+                    window.recycle();
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean globalAction(String name) {
+        int action;
+        switch (name) {
+            case "back": action = GLOBAL_ACTION_BACK; break;
+            case "home": action = GLOBAL_ACTION_HOME; break;
+            case "recents": action = GLOBAL_ACTION_RECENTS; break;
+            default: return false;
+        }
+        return performGlobalAction(action);
     }
 
     private AccessibilityNodeInfo focusedInput() {

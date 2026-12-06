@@ -718,3 +718,73 @@ esac
 	}
 	<-done
 }
+
+func TestTypeAtRefUsesCurrentGeneration(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	snapshot, err := session.Snapshot(ctx, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.TypeAt(ctx, "hello", false, "e1", snapshot.Generation); err != nil {
+		t.Fatalf("type by ref should focus and type: %v", err)
+	}
+}
+
+func TestWaitForTextAndGoneText(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	if _, err := session.WaitFor(ctx, 500, "", "Login", "", "", false); err != nil {
+		t.Fatalf("wait text should find Login: %v", err)
+	}
+	if _, err := session.WaitFor(ctx, 60, "", "", "", "Login", false); err == nil || !strings.Contains(err.Error(), "TIMEOUT") {
+		t.Fatalf("gone_text should time out for a present element: %v", err)
+	}
+}
+
+func TestBatchScroll(t *testing.T) {
+	session := newFakeSession(t)
+	batch, err := session.Batch(context.Background(), []BatchStep{{Action: "scroll", Direction: "up"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 1 || !batch.Results[0].OK {
+		t.Fatalf("batch scroll failed: %+v", batch)
+	}
+}
+
+func TestHelperForwardFallsBackWhenConfiguredPortIsOwned(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
+  *"devices -l"*) echo "List of devices attached"; echo "emulator-5554 device product:test model:test device:test transport_id:1" ;;
+  *"forward --list"*) echo "emulator-5554 tcp:27183 tcp:27183" ;;
+  *"forward tcp:"*) echo "ok" ;;
+  *) echo "ok" ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens"), A11yPort: 27183})
+	port, err := session.ensureHelperForward(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port == 27183 {
+		t.Fatalf("configured port was owned; expected a private port, got %d", port)
+	}
+}
+
+func TestLaunchAppWithExplicitActivity(t *testing.T) {
+	session := newFakeSession(t)
+	output, err := session.LaunchApp(context.Background(), "com.example", ".MainActivity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output["component"] != "com.example/.MainActivity" {
+		t.Fatalf("unexpected component: %+v", output)
+	}
+}

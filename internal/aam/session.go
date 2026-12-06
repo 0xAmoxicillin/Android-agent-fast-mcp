@@ -43,6 +43,7 @@ type Config struct {
 	A11yPort        int
 	A11yAutoInstall bool
 	A11yAPKPath     string
+	TrackDevices    bool
 }
 
 type Session struct {
@@ -70,6 +71,7 @@ type Session struct {
 
 	helper                 *helper.Client
 	helperSerial           string
+	a11yHostPort           int
 	helperUnavailableUntil time.Time
 	helperFailures         int
 	uiautomatorAvailable   bool
@@ -77,6 +79,7 @@ type Session struct {
 
 	emulatorProcess *os.Process
 	emulatorSerial  string
+	tracker         *adb.DeviceTracker
 }
 
 type ScreenInfo struct {
@@ -119,8 +122,12 @@ type BatchStep struct {
 	DurationMS       int    `json:"duration_ms,omitempty"`
 	MS               int    `json:"ms,omitempty"`
 	Foreground       string `json:"foreground,omitempty"`
+	Direction        string `json:"direction,omitempty"`
+	ResourceID       string `json:"resource_id,omitempty"`
+	GoneText         string `json:"gone_text,omitempty"`
 	MaxElements      int    `json:"max_elements,omitempty"`
 	IncludeInvisible bool   `json:"include_invisible,omitempty"`
+	IncludeSystemUI  bool   `json:"include_system_ui,omitempty"`
 }
 
 type BatchResult struct {
@@ -177,12 +184,16 @@ func NewSession(cfg Config) *Session {
 	}
 	client := adb.New(cfg.ADBPath, cfg.Serial)
 	client.Timeout = cfg.Timeout
-	return &Session{
+	session := &Session{
 		cfg:      cfg,
 		adb:      client,
 		serial:   cfg.Serial,
 		elements: map[string]ui.Element{},
 	}
+	if cfg.TrackDevices {
+		session.tracker = adb.StartDeviceTracker(context.Background())
+	}
+	return session
 }
 
 // ConfigureHelper enables the optional accessibility backend. autoInstall
@@ -258,20 +269,17 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 			return nil, err
 		}
 	}
-	hostPort := fmt.Sprintf("tcp:%d", s.cfg.A11yPort)
-	devicePort := fmt.Sprintf("tcp:%d", helper.DefaultPort)
-	// The forward is host-global; remove a stale mapping before binding the
-	// current device. --a11y-port is the host-side port; the helper always
-	// listens on DefaultPort inside the emulator.
-	_, _ = s.adb.WithSerial("").Run(helperCtx, "forward", "--remove", hostPort)
-	if _, err := s.adb.WithSerial(s.serial).Run(helperCtx, "forward", hostPort, devicePort); err != nil {
-		s.helperFailed(err)
-		return nil, err
+	hostPortNumber, forwardErr := s.ensureHelperForward(helperCtx)
+	if forwardErr != nil {
+		s.helperFailed(forwardErr)
+		return nil, forwardErr
 	}
+	hostPort := fmt.Sprintf("tcp:%d", hostPortNumber)
+	devicePort := fmt.Sprintf("tcp:%d", helper.DefaultPort)
 	var client *helper.Client
 	var lastErr error
 	for attempt := 0; attempt < 6; attempt++ {
-		client, lastErr = helper.Dial(helperCtx, fmt.Sprintf("127.0.0.1:%d", s.cfg.A11yPort), 2*time.Second)
+		client, lastErr = helper.Dial(helperCtx, fmt.Sprintf("127.0.0.1:%d", hostPortNumber), 2*time.Second)
 		if lastErr == nil {
 			break
 		}
@@ -289,7 +297,7 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 			_, _ = s.adb.WithSerial("").Run(helperCtx, "forward", "--remove", hostPort)
 			if _, forwardErr := s.adb.WithSerial(s.serial).Run(helperCtx, "forward", hostPort, devicePort); forwardErr == nil {
 				for attempt := 0; attempt < 3; attempt++ {
-					client, lastErr = helper.Dial(helperCtx, fmt.Sprintf("127.0.0.1:%d", s.cfg.A11yPort), 2*time.Second)
+					client, lastErr = helper.Dial(helperCtx, fmt.Sprintf("127.0.0.1:%d", hostPortNumber), 2*time.Second)
 					if lastErr == nil {
 						break
 					}
@@ -315,6 +323,60 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 	return client, nil
 }
 
+func freeLoopbackPort() (int, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port, nil
+}
+
+func (s *Session) ensureHelperForward(ctx context.Context) (int, error) {
+	devicePort := fmt.Sprintf("tcp:%d", helper.DefaultPort)
+	hostPort := s.cfg.A11yPort
+	if s.a11yHostPort > 0 {
+		hostPort = s.a11yHostPort
+	} else if hostPort > 0 {
+		// Another IDE/MCP process may already own the configured host port.
+		// Do not remove someone else's forward; allocate a private port.
+		if output, err := s.adb.WithSerial("").Run(ctx, "forward", "--list"); err == nil &&
+			strings.Contains(output, fmt.Sprintf("tcp:%d", hostPort)) {
+			hostPort = 0
+		}
+	}
+	if hostPort <= 0 {
+		next, err := freeLoopbackPort()
+		if err != nil {
+			return 0, err
+		}
+		hostPort = next
+	}
+	remove := func(port int) {
+		_, _ = s.adb.WithSerial("").Run(ctx, "forward", "--remove", fmt.Sprintf("tcp:%d", port))
+	}
+	forward := func(port int) error {
+		_, err := s.adb.WithSerial(s.serial).Run(ctx, "forward", fmt.Sprintf("tcp:%d", port), devicePort)
+		return err
+	}
+	remove(hostPort)
+	if err := forward(hostPort); err != nil {
+		// The configured host port can be held by another IDE/MCP process.
+		// Allocate a private loopback port and retry once.
+		next, freeErr := freeLoopbackPort()
+		if freeErr != nil {
+			return 0, err
+		}
+		remove(next)
+		if retryErr := forward(next); retryErr != nil {
+			return 0, retryErr
+		}
+		hostPort = next
+	}
+	s.a11yHostPort = hostPort
+	return hostPort, nil
+}
+
 func (s *Session) helperFailed(err error) {
 	s.closeHelper()
 	s.helperFailures++
@@ -332,11 +394,19 @@ func (s *Session) helperFailed(err error) {
 func (s *Session) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.tracker != nil {
+		s.tracker.Close()
+		s.tracker = nil
+	}
 	s.closeHelper()
-	if s.cfg.A11yPort > 0 {
+	port := s.a11yHostPort
+	if port <= 0 {
+		port = s.cfg.A11yPort
+	}
+	if port > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = s.adb.WithSerial("").Run(ctx, "forward", "--remove", fmt.Sprintf("tcp:%d", s.cfg.A11yPort))
+		_, _ = s.adb.WithSerial("").Run(ctx, "forward", "--remove", fmt.Sprintf("tcp:%d", port))
 	}
 }
 
@@ -380,18 +450,6 @@ func verifyEmulatorSerialWith(ctx context.Context, client *adb.Client, serial st
 				}
 			}
 		}
-		// Restarted emulators frequently come back on a different host port,
-		// so a stale serial like 127.0.0.1:16416 must be re-checked against
-		// the live device list instead of failing outright.
-		if strings.HasPrefix(serial, "127.0.0.1:") || strings.HasPrefix(serial, "localhost:") || strings.HasPrefix(serial, "[::1]:") {
-			if live, liveErr := client.WithSerial("").Devices(ctx); liveErr == nil {
-				for _, liveDevice := range live {
-					if liveDevice.Serial == serial && liveDevice.State == "device" && adb.HasEmulatorIdentity(liveDevice) {
-						return nil
-					}
-				}
-			}
-		}
 		return fmt.Errorf("DEVICE_NOT_SUPPORTED: v1 only supports Android emulators; %s looks like a real device", serial)
 	}
 	return fmt.Errorf("NO_DEVICE: serial %s not found", serial)
@@ -404,6 +462,17 @@ func (s *Session) ensureSerial(ctx context.Context) error {
 		// skipped on the tap hot path inside the TTL.
 		if s.serialVerified && time.Since(s.serialVerifiedAt) < 5*time.Second {
 			return nil
+		}
+		if s.serialVerified && s.tracker != nil {
+			if tracked, ok := s.tracker.Snapshot(); ok {
+				for _, device := range tracked {
+					if device.Serial == s.serial && device.State == "device" {
+						s.serialVerified = true
+						s.serialVerifiedAt = time.Now()
+						return nil
+					}
+				}
+			}
 		}
 		if err := s.verifyEmulatorSerial(ctx, s.serial); err != nil {
 			s.serialVerified = false
@@ -444,7 +513,31 @@ func (s *Session) listDevices(ctx context.Context, force bool) ([]adb.Device, er
 	if !force && time.Since(s.devicesCached) < time.Second && s.devices != nil {
 		return s.devices, nil
 	}
-	devices, err := s.adb.WithSerial("").Devices(ctx)
+	var devices []adb.Device
+	if s.tracker != nil {
+		if tracked, ok := s.tracker.Snapshot(); ok {
+			known := map[string]adb.Device{}
+			for _, device := range s.devices {
+				known[device.Serial] = device
+			}
+			devices = make([]adb.Device, 0, len(tracked))
+			for _, device := range tracked {
+				if previous, exists := known[device.Serial]; exists {
+					device.Product = previous.Product
+					device.Model = previous.Model
+					device.Device = previous.Device
+					device.TransportID = previous.TransportID
+					device.Emulator = device.Emulator || previous.Emulator
+				}
+				devices = append(devices, device)
+			}
+			s.devices = devices
+			s.devicesCached = time.Now()
+			return devices, nil
+		}
+	}
+	var err error
+	devices, err = s.adb.WithSerial("").Devices(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -668,12 +761,16 @@ func (s *Session) DeviceInfo(ctx context.Context) (map[string]any, error) {
 }
 
 func (s *Session) Snapshot(ctx context.Context, maxElements int, includeInvisible bool) (*SnapshotResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.snapshotLocked(ctx, maxElements, includeInvisible)
+	return s.SnapshotFiltered(ctx, maxElements, includeInvisible, false)
 }
 
-func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeInvisible bool) (*SnapshotResult, error) {
+func (s *Session) SnapshotFiltered(ctx context.Context, maxElements int, includeInvisible, includeSystemUI bool) (*SnapshotResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked(ctx, maxElements, includeInvisible, includeSystemUI)
+}
+
+func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeInvisible, includeSystemUI bool) (*SnapshotResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
@@ -742,7 +839,7 @@ func (s *Session) snapshotLocked(ctx context.Context, maxElements int, includeIn
 		return nil, err
 	}
 	nextGeneration := s.generation + 1
-	snapshot, err := ui.Parse(data, nextGeneration, maxElements, includeInvisible)
+	snapshot, err := ui.Parse(data, nextGeneration, maxElements, includeInvisible, includeSystemUI)
 	if err != nil {
 		s.dirty = true
 		return nil, err
@@ -849,17 +946,29 @@ func (s *Session) tapLocked(ctx context.Context, ref string, generation, x, y in
 }
 
 func (s *Session) Type(ctx context.Context, text string, clear bool) (map[string]any, error) {
+	return s.TypeAt(ctx, text, clear, "", 0)
+}
+
+// TypeAt optionally focuses an element ref before typing. This avoids
+// multi-column form fields sending text to whichever input happened to have
+// focus previously.
+func (s *Session) TypeAt(ctx context.Context, text string, clear bool, ref string, generation int) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	return s.typeLocked(ctx, text, clear)
+	return s.typeLocked(ctx, text, clear, ref, generation)
 }
 
-func (s *Session) typeLocked(ctx context.Context, text string, clear bool) (map[string]any, error) {
+func (s *Session) typeLocked(ctx context.Context, text string, clear bool, ref string, generation int) (map[string]any, error) {
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
+	}
+	if ref != "" {
+		if _, err := s.tapLocked(ctx, ref, generation, 0, 0, false); err != nil {
+			return nil, err
+		}
 	}
 	if text == "" && !clear {
 		return map[string]any{"typed": 0, "serial": s.serial}, nil
@@ -994,11 +1103,13 @@ func withActionTimeout(parent context.Context, timeout time.Duration) (context.C
 func (s *Session) Key(ctx context.Context, key string) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.keyLocked(ctx, key)
+}
+
+func (s *Session) keyLocked(ctx context.Context, key string) (map[string]any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("CANCELLED: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
-	defer cancel()
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
@@ -1009,8 +1120,40 @@ func (s *Session) Key(ctx context.Context, key string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	globalName := ""
+	switch key {
+	case "KEYCODE_BACK":
+		globalName = "back"
+	case "KEYCODE_HOME":
+		globalName = "home"
+	case "KEYCODE_APP_SWITCH":
+		globalName = "recents"
+	}
+	if globalName != "" {
+		helperClient, helperErr := s.ensureHelper(ctx)
+		opCtx, cancel := withActionTimeout(ctx, keyTimeout)
+		defer cancel()
+		if helperErr == nil {
+			if actionErr := helperClient.GlobalAction(opCtx, globalName); actionErr == nil {
+				s.dirty = true
+				return map[string]any{"serial": s.serial, "key": key, "source": "a11y", "stale": true}, nil
+			} else if opCtx.Err() != nil {
+				return nil, fmt.Errorf("CANCELLED: %w", opCtx.Err())
+			} else if !helper.IsOperationError(actionErr) {
+				s.helperFailed(actionErr)
+			}
+		}
+		if _, err := client.Shell(opCtx, "input", "keyevent", key); err != nil {
+			s.dirty = true
+			return nil, err
+		}
+		s.dirty = true
+		return map[string]any{"serial": s.serial, "key": key, "source": "adb", "stale": true}, nil
+	}
+	opCtx, cancel := withActionTimeout(ctx, keyTimeout)
+	defer cancel()
 	s.dirty = true
-	if _, err := client.Shell(ctx, "input", "keyevent", key); err != nil {
+	if _, err := client.Shell(opCtx, "input", "keyevent", key); err != nil {
 		return nil, err
 	}
 	return map[string]any{"serial": s.serial, "key": key, "stale": true}, nil
@@ -1061,9 +1204,101 @@ func (s *Session) swipeLocked(ctx context.Context, client *adb.Client, x1, y1, x
 	return err
 }
 
+func (s *Session) scrollLocked(ctx context.Context, direction string) (map[string]any, error) {
+	screen, err := s.screenInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client, err := s.client()
+	if err != nil {
+		return nil, err
+	}
+	centerX, centerY := screen.Width/2, screen.Height/2
+	var x1, y1, x2, y2 int
+	switch strings.ToLower(direction) {
+	case "down":
+		x1, y1, x2, y2 = centerX, screen.Height*8/10, centerX, screen.Height*2/10
+	case "up":
+		x1, y1, x2, y2 = centerX, screen.Height*2/10, centerX, screen.Height*8/10
+	case "left":
+		x1, y1, x2, y2 = screen.Width*8/10, centerY, screen.Width*2/10, centerY
+	case "right":
+		x1, y1, x2, y2 = screen.Width*2/10, centerY, screen.Width*8/10, centerY
+	default:
+		return nil, fmt.Errorf("INVALID_ARGUMENT: direction must be up, down, left, or right")
+	}
+	if err := s.swipeLocked(ctx, client, x1, y1, x2, y2, 300); err != nil {
+		return nil, err
+	}
+	s.dirty = true
+	return map[string]any{"serial": s.serial, "direction": direction, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stale": true}, nil
+}
+
 func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[string]any, error) {
+	return s.WaitFor(ctx, ms, foreground, "", "", "", false)
+}
+
+func (s *Session) WaitFor(ctx context.Context, ms int, foreground, text, resourceID, goneText string, includeSystemUI bool) (map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waitLocked(ctx, ms, foreground, text, resourceID, goneText, includeSystemUI)
+}
+
+func (s *Session) waitLocked(ctx context.Context, ms int, foreground, text, resourceID, goneText string, includeSystemUI bool) (map[string]any, error) {
 	if ms > maxWaitMS {
 		ms = maxWaitMS
+	}
+	hasCondition := text != "" || resourceID != "" || goneText != ""
+	if hasCondition {
+		if ms <= 0 {
+			ms = 10000
+		}
+		deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
+		for {
+			snapshot, err := s.snapshotLocked(ctx, 0, false, includeSystemUI)
+			if err != nil {
+				return nil, err
+			}
+			matched := false
+			for _, element := range snapshot.Elements {
+				haystack := strings.ToLower(element.Text + " " + element.Desc + " " + element.ResourceID)
+				if text != "" && strings.Contains(haystack, strings.ToLower(text)) {
+					matched = true
+				}
+				if resourceID != "" && strings.Contains(strings.ToLower(element.ResourceID), strings.ToLower(resourceID)) {
+					matched = true
+				}
+				if goneText != "" && strings.Contains(haystack, strings.ToLower(goneText)) {
+					matched = true
+				}
+			}
+			if goneText != "" {
+				matched = !matched
+				// A screenshot fallback has no element list; do not treat that
+				// as "gone" just because the tree was unavailable.
+				if snapshot.Source == "screenshot" && len(snapshot.Elements) == 0 {
+					matched = false
+				}
+			}
+			if matched {
+				return map[string]any{
+					"waited_ms":   ms - int(time.Until(deadline).Milliseconds()),
+					"generation":  snapshot.Generation,
+					"matched":     true,
+					"text":        text,
+					"resource_id": resourceID,
+					"gone_text":   goneText,
+				}, nil
+			}
+			if time.Now().After(deadline) {
+				return nil, fmt.Errorf("TIMEOUT: UI condition was not met within %dms", ms)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(120 * time.Millisecond):
+			}
+		}
 	}
 	if ms > 0 {
 		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
@@ -1077,20 +1312,9 @@ func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[stri
 	if foreground == "" {
 		return map[string]any{"waited_ms": ms}, nil
 	}
-	s.mu.Lock()
-	if err := s.ensureSerial(ctx); err != nil {
-		s.mu.Unlock()
-		return nil, err
-	}
-	client, err := s.client()
-	if err != nil {
-		s.mu.Unlock()
-		return nil, err
-	}
-	s.mu.Unlock()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		current, err := client.ForegroundPackage(ctx)
+		current, err := s.foregroundLocked(ctx)
 		if err == nil && current == foreground {
 			return map[string]any{"waited_ms": ms, "foreground": foreground}, nil
 		}
@@ -1101,6 +1325,23 @@ func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[stri
 		}
 	}
 	return nil, fmt.Errorf("TIMEOUT: foreground package did not become %s", foreground)
+}
+
+func (s *Session) foregroundLocked(ctx context.Context) (string, error) {
+	if clientHelper, helperErr := s.ensureHelper(ctx); helperErr == nil {
+		if packageName, err := clientHelper.Foreground(ctx); err == nil {
+			return packageName, nil
+		} else if ctx.Err() != nil {
+			return "", ctx.Err()
+		} else if !helper.IsOperationError(err) {
+			s.helperFailed(err)
+		}
+	}
+	client, err := s.client()
+	if err != nil {
+		return "", err
+	}
+	return client.ForegroundPackage(ctx)
 }
 
 func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, error) {
@@ -1137,7 +1378,7 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 		result := BatchResult{Index: index, Action: step.Action}
 		switch step.Action {
 		case "snapshot":
-			snapshot, err := s.snapshotLocked(ctx, step.MaxElements, step.IncludeInvisible)
+			snapshot, err := s.snapshotLocked(ctx, step.MaxElements, step.IncludeInvisible, step.IncludeSystemUI)
 			if err != nil {
 				result.Error = err.Error()
 				// snapshotLocked marks the session dirty on failure; keep the
@@ -1195,7 +1436,11 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 			}
 		case "type":
 			wasDirty := s.dirty
-			_, err := s.typeLocked(ctx, step.Text, step.Clear)
+			typeGeneration := step.Generation
+			if step.Ref != "" && typeGeneration == 0 {
+				typeGeneration = s.generation
+			}
+			_, err := s.typeLocked(ctx, step.Text, step.Clear, step.Ref, typeGeneration)
 			result.OK = err == nil
 			if err != nil {
 				result.Error = err.Error()
@@ -1209,16 +1454,11 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 				mutatedSinceSnapshot = true
 			}
 		case "key":
-			client, err := s.client()
+			_, err := s.keyLocked(ctx, step.Key)
+			result.OK = err == nil
 			if err != nil {
 				result.Error = err.Error()
-			} else if !validKey(step.Key) {
-				result.Error = "INVALID_ARGUMENT: key must be a KEYCODE_* value"
-			} else if _, err := client.Shell(ctx, "input", "keyevent", step.Key); err != nil {
-				result.Error = err.Error()
-				mutatedSinceSnapshot = true
 			} else {
-				result.OK = true
 				mutatedSinceSnapshot = true
 			}
 		case "swipe":
@@ -1242,51 +1482,26 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 					mutatedSinceSnapshot = true
 				}
 			}
-		case "wait":
-			client, err := s.client()
+		case "scroll":
+			direction := step.Direction
+			if direction == "" {
+				direction = step.Text
+			}
+			_, err := s.scrollLocked(ctx, direction)
+			result.OK = err == nil
 			if err != nil {
 				result.Error = err.Error()
-			} else if step.Foreground == "" {
-				ms := step.MS
-				if ms > maxWaitMS {
-					ms = maxWaitMS
-				}
-				if ms > 0 {
-					timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						result.Error = "CANCELLED: " + ctx.Err().Error()
-					case <-timer.C:
-						result.OK = true
-					}
-				} else {
-					result.OK = true
-				}
 			} else {
-				deadline := time.Now().Add(10 * time.Second)
-				for time.Now().Before(deadline) {
-					current, ferr := client.ForegroundPackage(ctx)
-					if ferr == nil && current == step.Foreground {
-						result.OK = true
-						break
-					}
-					select {
-					case <-ctx.Done():
-						result.Error = "CANCELLED: " + ctx.Err().Error()
-						output.Results = append(output.Results, result)
-						output.StoppedAt = index
-						output.Completed = false
-						s.dirty = mutatedSinceSnapshot
-						output.Generation = s.generation
-						output.Stale = s.dirty
-						return output, nil
-					case <-time.After(200 * time.Millisecond):
-					}
-				}
-				if !result.OK {
-					result.Error = fmt.Sprintf("TIMEOUT: foreground package did not become %s", step.Foreground)
-				}
+				mutatedSinceSnapshot = true
+			}
+		case "wait":
+			outputWait, err := s.waitLocked(ctx, step.MS, step.Foreground, step.Text, step.ResourceID, step.GoneText, step.IncludeSystemUI)
+			if err != nil {
+				result.Error = err.Error()
+			} else {
+				result.OK = true
+				result.Generation = s.generation
+				_ = outputWait
 			}
 		default:
 			result.Error = fmt.Sprintf("UNSUPPORTED: batch action %q", step.Action)
@@ -1532,11 +1747,35 @@ func (s *Session) Install(ctx context.Context, apkPath string) (map[string]any, 
 	return map[string]any{"serial": serial, "apk": apkPath, "output": strings.TrimSpace(output)}, nil
 }
 
-func (s *Session) LaunchApp(ctx context.Context, packageName string) (map[string]any, error) {
+func (s *Session) LaunchApp(ctx context.Context, packageName, activity string) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !validPackage(packageName) {
 		return nil, fmt.Errorf("INVALID_ARGUMENT: invalid package name")
+	}
+	if activity != "" {
+		component := packageName + "/" + activity
+		if !validComponent(component) {
+			return nil, fmt.Errorf("INVALID_ARGUMENT: invalid activity component")
+		}
+		if err := s.ensureSerial(ctx); err != nil {
+			return nil, err
+		}
+		client, err := s.client()
+		if err != nil {
+			return nil, err
+		}
+		output, err := client.Shell(ctx, "am", "start", "-n", shellQuote(component))
+		if err != nil {
+			return nil, err
+		}
+		s.dirty = true
+		return map[string]any{
+			"serial":    s.serial,
+			"package":   packageName,
+			"component": component,
+			"output":    strings.TrimSpace(output),
+		}, nil
 	}
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
@@ -1602,11 +1841,7 @@ func (s *Session) Foreground(ctx context.Context) (map[string]any, error) {
 	if err := s.ensureSerial(ctx); err != nil {
 		return nil, err
 	}
-	client, err := s.client()
-	if err != nil {
-		return nil, err
-	}
-	packageName, err := client.ForegroundPackage(ctx)
+	packageName, err := s.foregroundLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1646,6 +1881,9 @@ func (s *Session) Status(ctx context.Context) (map[string]any, error) {
 		"device_verified":       s.serialVerified,
 		"ui_tree":               time.Now().After(s.uiTreeUnavailableUntil),
 		"a11y_port":             s.cfg.A11yPort,
+		"a11y_host_port":        s.a11yHostPort,
+		"device_tracker":        s.tracker != nil,
+		"device_tracker_ready":  s.tracker != nil && s.tracker.Ready(),
 		"a11y_configured":       s.cfg.A11yPort > 0,
 		"a11y_connected":        s.helper != nil,
 		"a11y_auto_install":     s.cfg.A11yAutoInstall,

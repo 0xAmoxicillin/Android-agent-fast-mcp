@@ -30,7 +30,7 @@ Android Agent Fast MCP (AAM) is a lightweight MCP server that gives an agent **7
 | Tool surface | 7 tools: `session/device/emulator/app/ui/screen/log` |
 | Tap | **2–3ms** via helper, ~21–38ms pure ADB |
 | Tree | **50–66ms** with helper; AVD uiautomator ~2s |
-| Batch | 5 taps in **6–12ms** (p50) |
+| Batch | 5 taps batch **~218ms** (serialized gestures) (p50) |
 | Safety | generation + dirty + TTL, no silent stale-ref taps |
 | Fallback | `a11y > uiautomator > screenshot`; automatic fallback |
 
@@ -46,7 +46,7 @@ A ref tap on “网络和互联网” in Android Settings jumps to the next page
 
 - 19/19 launchable user apps opened and clicked (partly via UI-tree refs), then `app.stop`.
 - 1000 MCP calls / 1800 internal actions: **0 failures**.
-- tap p50 **2.2ms**, tree p50 **50.8ms**, batch(5 taps) p50 **5.6ms**.
+- tap p50 **2.2ms**, tree p50 **50.8ms**, batch(5 taps) p50 **218ms**.
 
 See [BENCHMARK.md](BENCHMARK.md), [COMPARISON.md](COMPARISON.md), and the [Chinese README](README.md) for full details.
 

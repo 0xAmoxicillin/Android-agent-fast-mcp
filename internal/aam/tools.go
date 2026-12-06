@@ -34,6 +34,7 @@ type EmulatorInput struct {
 type AppInput struct {
 	Action        string `json:"action,omitempty" jsonschema:"list, info, install, launch, stop, or foreground"`
 	Package       string `json:"package,omitempty"`
+	Activity      string `json:"activity,omitempty" jsonschema:"optional explicit launcher activity, e.g. .MainActivity"`
 	APKPath       string `json:"apk_path,omitempty"`
 	IncludeSystem bool   `json:"include_system,omitempty"`
 }
@@ -56,9 +57,12 @@ type UIInput struct {
 	MS               int         `json:"ms,omitempty" jsonschema:"wait duration in milliseconds"`
 	Foreground       string      `json:"foreground,omitempty" jsonschema:"wait until this package is foreground"`
 	Direction        string      `json:"direction,omitempty" jsonschema:"scroll direction: up, down, left, or right"`
+	ResourceID       string      `json:"resource_id,omitempty" jsonschema:"wait until an element with this resource id appears"`
+	GoneText         string      `json:"gone_text,omitempty" jsonschema:"wait until this text disappears from the UI tree"`
 	MaxElements      int         `json:"max_elements,omitempty" jsonschema:"maximum elements returned by tree snapshot"`
 	MaxWidth         int         `json:"max_width,omitempty" jsonschema:"downscale screenshot/tree fallback image to this width; 0 keeps full resolution"`
 	IncludeInvisible bool        `json:"include_invisible,omitempty"`
+	IncludeSystemUI  bool        `json:"include_system_ui,omitempty" jsonschema:"include com.android.systemui status bar/clock/notification nodes; default false"`
 	Steps            []BatchStep `json:"steps,omitempty"`
 }
 
@@ -161,7 +165,7 @@ func Register(server *mcp.Server, session *Session) {
 			output, err := session.Install(ctx, input.APKPath)
 			return nil, output, err
 		case "launch":
-			output, err := session.LaunchApp(ctx, input.Package)
+			output, err := session.LaunchApp(ctx, input.Package, input.Activity)
 			return nil, output, err
 		case "stop":
 			output, err := session.StopApp(ctx, input.Package)
@@ -191,7 +195,7 @@ func Register(server *mcp.Server, session *Session) {
 				}
 				return screenshotResult(capture, "screenshot", "screenshot snapshot; prefer tree when available, use coordinates for visual-only UI"), nil, nil
 			}
-			output, err := session.Snapshot(ctx, input.MaxElements, input.IncludeInvisible)
+			output, err := session.SnapshotFiltered(ctx, input.MaxElements, input.IncludeInvisible, input.IncludeSystemUI)
 			if err != nil && isUIUnavailable(err) {
 				capture, captureErr := session.CaptureWithWidth(ctx, input.MaxWidth)
 				if captureErr == nil {
@@ -217,7 +221,7 @@ func Register(server *mcp.Server, session *Session) {
 			output, err := session.Tap(ctx, input.Ref, input.Generation, x, y)
 			return nil, output, err
 		case "type":
-			output, err := session.Type(ctx, input.Text, input.Clear)
+			output, err := session.TypeAt(ctx, input.Text, input.Clear, input.Ref, input.Generation)
 			return nil, output, err
 		case "key":
 			output, err := session.Key(ctx, input.Key)
@@ -231,7 +235,7 @@ func Register(server *mcp.Server, session *Session) {
 		case "scroll":
 			return session.scroll(ctx, input.Direction)
 		case "wait":
-			output, err := session.Wait(ctx, input.MS, input.Foreground)
+			output, err := session.WaitFor(ctx, input.MS, input.Foreground, input.Text, input.ResourceID, input.GoneText, input.IncludeSystemUI)
 			return nil, output, err
 		case "batch":
 			if len(input.Steps) == 0 {
@@ -244,7 +248,19 @@ func Register(server *mcp.Server, session *Session) {
 						capture, captureErr := session.Capture(ctx)
 						if captureErr == nil {
 							body, _ := json.Marshal(output)
+							payload := map[string]any{
+								"mode":       "screenshot_fallback",
+								"path":       capture.Path,
+								"mime":       capture.MIME,
+								"bytes":      capture.Bytes,
+								"serial":     capture.Serial,
+								"screen":     capture.Screen,
+								"generation": capture.Generation,
+								"stale":      capture.Stale,
+								"batch":      output,
+							}
 							return &mcp.CallToolResult{
+								StructuredContent: payload,
 								Content: []mcp.Content{
 									&mcp.ImageContent{MIMEType: capture.MIME, Data: capture.Data},
 									&mcp.TextContent{Text: fmt.Sprintf("UI tree unavailable during batch; screenshot fallback: %s; batch: %s", capture.Path, string(body))},
@@ -342,25 +358,8 @@ func isUIUnavailableText(message string) bool {
 }
 
 func (s *Session) scroll(ctx context.Context, direction string) (*mcp.CallToolResult, any, error) {
-	screen, err := s.ScreenInfo(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	centerX := screen.Width / 2
-	centerY := screen.Height / 2
-	var x1, y1, x2, y2 int
-	switch strings.ToLower(direction) {
-	case "down":
-		x1, y1, x2, y2 = centerX, screen.Height*8/10, centerX, screen.Height*2/10
-	case "up":
-		x1, y1, x2, y2 = centerX, screen.Height*2/10, centerX, screen.Height*8/10
-	case "left":
-		x1, y1, x2, y2 = screen.Width*8/10, centerY, screen.Width*2/10, centerY
-	case "right":
-		x1, y1, x2, y2 = screen.Width*2/10, centerY, screen.Width*8/10, centerY
-	default:
-		return nil, nil, fmt.Errorf("INVALID_ARGUMENT: direction must be up, down, left, or right")
-	}
-	output, err := s.Swipe(ctx, x1, y1, x2, y2, 300)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	output, err := s.scrollLocked(ctx, direction)
 	return nil, output, err
 }

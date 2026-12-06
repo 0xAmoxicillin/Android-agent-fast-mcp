@@ -178,7 +178,7 @@ App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI �
 | tree p50 / 成功率 | **52.5ms** / 30/30 | 1611ms / **0/30**（MuMu 无 `uiautomator`） | 174.8ms / 30/30 |
 | tap p50 / 成功率 | **2.3ms** / 50/50 | 31.1ms / 50/50 | 25.6ms / 50/50 |
 | screenshot p50 | 304ms（冷启动长尾 2.8s） | 1198ms | **170ms** |
-| batch 5 taps p50 | **11.7ms** | 152ms | 130ms |
+| batch 5 taps p50 | 218ms | 152ms | **130ms** |
 | swipe 300ms p50 | **307ms** | 350ms | 1038ms |
 
 说明：
@@ -195,8 +195,51 @@ App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI �
 | tap | 400 | 400 | **2.2ms** | 3.7ms | 8.9ms | 66.2ms |
 | tree | 300 | 300 | **50.4ms** | 58.4ms | 94.9ms | 276.2ms |
 | key | 200 | 200 | 24.5ms | 41.8ms | 49.2ms | 332.2ms |
-| batch(5 taps) | 100 | 100 | **5.5ms** | 7.8ms | 54.2ms | 58.4ms |
+| batch(5 taps) | 100 | 100 | **218ms** | 225ms | 382ms | 382ms |
 
 1000 次调用 / 1800 个内部动作，0 失败。19 个可启动用户 App 打开 19/19、点击 19/19（部分通过 UI 树 ref），另 1 个包无 launcher Activity；12 次滑动全过；`com.android.adbkeyboard` 无启动 Activity，按预期报 `APP_LAUNCH_FAILED`。
 
 > 旧数据中的“5 次 swipe batch 17ms”是异步派发耗时，不代表手势完成；现在 helper 默认等待 `onCompleted`，5 次 300ms swipe 约 1.6s，这是正确的物理耗时。
+
+## 2026-12-06 第二批 helper/控制层冒烟（MuMu）
+
+最新 helper APK 重装后，同一台 MuMu（`127.0.0.1:16416`）验证：
+
+| 项目 | 结果 |
+|---|---|
+| `app.foreground` | helper 快路径返回 `app.lawnchair` |
+| `ui.key HOME/BACK` | 走 helper `global_action`，返回 `source=a11y` |
+| `ui.wait text=设置` | 423ms 命中 |
+| `ui.wait gone_text=设置` | 150ms 超时，返回 `TIMEOUT` |
+| `ui.batch scroll` | 成功，generation 3 |
+| `include_system_ui` | 默认 39 个元素；显式包含后 50 个 |
+| `app.launch activity=.Settings` | 成功启动 `com.android.settings/.Settings` |
+| 双 MCP 客户端（都请求 27183） | 自动分配 60711 / 60750，两个客户端 tree 均成功 |
+| `ui.type ref`（Browser URL 栏） | 成功输入 `example.com`，返回 typed=11 |
+
+说明：`foreground`/导航键/条件 wait/scroll/SystemUI 过滤/动态端口/type ref 都是真实 MCP 调用；type ref 在 Browser 的 URL 栏上完成了真实输入。
+
+## 2026-12-06 最终 19-App + 1000 次回归（第二批构建）
+
+同一台 MuMu（`127.0.0.1:16416`），最新 helper APK，`include_system_ui=false`：
+
+| 项 | 结果 |
+|---|---:|
+| 包总数 | 20 |
+| 可启动 App | 19 |
+| 成功打开 | 19/19 |
+| 点击成功 | 19/19（部分坐标兜底） |
+| `app.stop` | 19/19 |
+| tree 非空 | 17/20 |
+| 通过 ref 点击 | 6 个 |
+
+1000 次混合操作（batch 5 taps / tree / tap / HOME）：
+
+```text
+1000 次调用
+1000 成功
+0 失败
+p50 45.2ms（batch 串行手势拉高了混合中位数）
+```
+
+说明：batch 5 taps 约 218ms 是手势串行的物理成本；单次 tap 仍约 2–3ms。tree 为空的 3 个包按设计回退坐标点击，未失败。

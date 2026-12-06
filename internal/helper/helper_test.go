@@ -150,3 +150,55 @@ func TestClientScreenshot(t *testing.T) {
 	}
 	<-done
 }
+
+func TestClientForegroundAndGlobalAction(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	actions := make(chan string, 2)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		writer := bufio.NewWriter(conn)
+		for i := 0; i < 2; i++ {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var request map[string]any
+			_ = json.Unmarshal(line, &request)
+			action, _ := request["action"].(string)
+			actions <- action
+			response := map[string]any{"ok": true}
+			if action == "foreground" {
+				response["package"] = "com.example"
+			}
+			data, _ := json.Marshal(response)
+			_, _ = writer.Write(append(data, '\n'))
+			_ = writer.Flush()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	client, err := Dial(ctx, listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	pkg, err := client.Foreground(ctx)
+	if err != nil || pkg != "com.example" {
+		t.Fatalf("foreground = %q, %v", pkg, err)
+	}
+	if err := client.GlobalAction(ctx, "home"); err != nil {
+		t.Fatal(err)
+	}
+	if <-actions != "foreground" || <-actions != "global_action" {
+		t.Fatal("unexpected helper actions")
+	}
+}

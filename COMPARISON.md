@@ -61,7 +61,7 @@
 | tree p50 | **52.5ms** | 失败 | 174.8ms |
 | tap p50 | **2.3ms** | 31.1ms | 25.6ms |
 | screenshot p50 | 304ms | 1198ms | **170ms** |
-| batch 5 taps p50 | **11.7ms** | 152ms | 130ms |
+| batch 5 taps p50 | 218ms | 152ms | **130ms** |
 | swipe 300ms p50 | **307ms** | 350ms | 1038ms |
 
 AAM 的 tree/tap/batch 走 a11y helper；截图也走 helper 的 `takeScreenshot`。mobile-mcp 截图更快是因为设备端 `mobilecli`；AAM 不引入额外常驻进程。详见 `BENCHMARK.md`。
@@ -116,4 +116,4 @@ AAM 的 tree/tap/batch 走 a11y helper；截图也走 helper 的 `takeScreenshot
 
 只有完成这组同机对比，才能把“更优秀”从工程判断升级为可复现的市场结论。当前状态应表述为：
 
-> AAM 在同一台 MuMu 上 tree/tap/batch 领先 mobile-mcp 与 adb-mcp，截图与 mobile-mcp 接近；工具面最小。
+> AAM 在同一台 MuMu 上 tree/tap 领先 mobile-mcp 与 adb-mcp；batch 因串行手势慢于 mobile-mcp；截图与 mobile-mcp 接近；工具面最小。

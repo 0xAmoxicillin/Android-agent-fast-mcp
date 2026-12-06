@@ -25,7 +25,7 @@ func main() {
 		screenshot   = flag.String("screenshot-dir", "", "screenshot output directory")
 		allowInstall = flag.Bool("allow-install", false, "allow app.install")
 		allowWipe    = flag.Bool("allow-wipe", false, "allow emulator wipe-data")
-		a11yPort     = flag.Int("a11y-port", 0, "optional on-device accessibility helper TCP port (0 disables)")
+		a11yPort     = flag.Int("a11y-port", 0, "optional host-side accessibility helper TCP port (0 disables; auto-picks a free port on conflict)")
 		a11yMode     = flag.String("a11y-mode", "", "accessibility helper mode: ask, on, or off (default: ask on first run)")
 		showVersion  = flag.Bool("version", false, "print version")
 	)
@@ -83,6 +83,7 @@ func main() {
 		Timeout:         15 * time.Second,
 		A11yPort:        helperPort,
 		A11yAutoInstall: autoInstall,
+		TrackDevices:    true,
 	})
 	defer session.Close()
 	server := mcp.NewServer(&mcp.Implementation{
