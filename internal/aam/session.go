@@ -323,6 +323,16 @@ func (s *Session) ensureHelper(ctx context.Context) (*helper.Client, error) {
 	return client, nil
 }
 
+func forwardListContainsPort(output string, port int) bool {
+	token := fmt.Sprintf("tcp:%d", port)
+	for _, field := range strings.Fields(output) {
+		if field == token {
+			return true
+		}
+	}
+	return false
+}
+
 func freeLoopbackPort() (int, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -341,7 +351,7 @@ func (s *Session) ensureHelperForward(ctx context.Context) (int, error) {
 		// Another IDE/MCP process may already own the configured host port.
 		// Do not remove someone else's forward; allocate a private port.
 		if output, err := s.adb.WithSerial("").Run(ctx, "forward", "--list"); err == nil &&
-			strings.Contains(output, fmt.Sprintf("tcp:%d", hostPort)) {
+			forwardListContainsPort(output, hostPort) {
 			hostPort = 0
 		}
 	}
@@ -530,6 +540,32 @@ func (s *Session) listDevices(ctx context.Context, force bool) ([]adb.Device, er
 					device.Emulator = device.Emulator || previous.Emulator
 				}
 				devices = append(devices, device)
+			}
+			// track-devices only carries serial/state. Enrich metadata once
+			// from `devices -l`, then reuse it on later tracker snapshots.
+			missingMetadata := false
+			for _, device := range devices {
+				if device.Model == "" && device.Product == "" {
+					missingMetadata = true
+					break
+				}
+			}
+			if missingMetadata {
+				if enriched, enrichErr := s.adb.WithSerial("").Devices(ctx); enrichErr == nil {
+					bySerial := map[string]adb.Device{}
+					for _, device := range enriched {
+						bySerial[device.Serial] = device
+					}
+					for index := range devices {
+						if metadata, ok := bySerial[devices[index].Serial]; ok {
+							devices[index].Product = metadata.Product
+							devices[index].Model = metadata.Model
+							devices[index].Device = metadata.Device
+							devices[index].TransportID = metadata.TransportID
+							devices[index].Emulator = devices[index].Emulator || metadata.Emulator
+						}
+					}
+				}
 			}
 			s.devices = devices
 			s.devicesCached = time.Now()
@@ -1239,9 +1275,55 @@ func (s *Session) Wait(ctx context.Context, ms int, foreground string) (map[stri
 }
 
 func (s *Session) WaitFor(ctx context.Context, ms int, foreground, text, resourceID, goneText string, includeSystemUI bool) (map[string]any, error) {
+	hasCondition := text != "" || resourceID != "" || goneText != ""
+	if !hasCondition && foreground == "" {
+		if ms > maxWaitMS {
+			ms = maxWaitMS
+		}
+		if ms > 0 {
+			timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		return map[string]any{"waited_ms": ms}, nil
+	}
+	if !hasCondition && foreground != "" {
+		return s.waitForeground(ctx, ms, foreground)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.waitLocked(ctx, ms, foreground, text, resourceID, goneText, includeSystemUI)
+}
+
+func (s *Session) waitForeground(ctx context.Context, ms int, foreground string) (map[string]any, error) {
+	if ms <= 0 || ms > maxWaitMS {
+		ms = 10000
+	}
+	start := time.Now()
+	deadline := start.Add(time.Duration(ms) * time.Millisecond)
+	for {
+		s.mu.Lock()
+		current, err := s.foregroundLocked(ctx)
+		s.mu.Unlock()
+		if err == nil && current == foreground {
+			return map[string]any{
+				"waited_ms":  int(time.Since(start).Milliseconds()),
+				"foreground": foreground,
+			}, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("TIMEOUT: foreground package did not become %s", foreground)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 func (s *Session) waitLocked(ctx context.Context, ms int, foreground, text, resourceID, goneText string, includeSystemUI bool) (map[string]any, error) {
@@ -1259,28 +1341,27 @@ func (s *Session) waitLocked(ctx context.Context, ms int, foreground, text, reso
 			if err != nil {
 				return nil, err
 			}
-			matched := false
+			hasText := text == ""
+			hasResource := resourceID == ""
+			hasGone := true // absence is satisfied until a matching element is found
 			for _, element := range snapshot.Elements {
 				haystack := strings.ToLower(element.Text + " " + element.Desc + " " + element.ResourceID)
 				if text != "" && strings.Contains(haystack, strings.ToLower(text)) {
-					matched = true
+					hasText = true
 				}
 				if resourceID != "" && strings.Contains(strings.ToLower(element.ResourceID), strings.ToLower(resourceID)) {
-					matched = true
+					hasResource = true
 				}
 				if goneText != "" && strings.Contains(haystack, strings.ToLower(goneText)) {
-					matched = true
+					hasGone = false
 				}
 			}
-			if goneText != "" {
-				matched = !matched
-				// A screenshot fallback has no element list; do not treat that
-				// as "gone" just because the tree was unavailable.
-				if snapshot.Source == "screenshot" && len(snapshot.Elements) == 0 {
-					matched = false
-				}
+			// A screenshot fallback has no element list; do not treat that as
+			// "gone" just because the tree was unavailable.
+			if goneText != "" && snapshot.Source == "screenshot" && len(snapshot.Elements) == 0 {
+				hasGone = false
 			}
-			if matched {
+			if hasText && hasResource && hasGone {
 				return map[string]any{
 					"waited_ms":   ms - int(time.Until(deadline).Milliseconds()),
 					"generation":  snapshot.Generation,
@@ -1435,6 +1516,10 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 				mutatedSinceSnapshot = true
 			}
 		case "type":
+			if step.Ref != "" && mutatedSinceSnapshot {
+				result.Error = "STALE_REF: a mutating step happened after the last snapshot"
+				break
+			}
 			wasDirty := s.dirty
 			typeGeneration := step.Generation
 			if step.Ref != "" && typeGeneration == 0 {
@@ -1458,6 +1543,9 @@ func (s *Session) Batch(ctx context.Context, steps []BatchStep) (*BatchOutput, e
 			result.OK = err == nil
 			if err != nil {
 				result.Error = err.Error()
+				if !isPureInputError(err) {
+					mutatedSinceSnapshot = true
+				}
 			} else {
 				mutatedSinceSnapshot = true
 			}
@@ -1769,12 +1857,16 @@ func (s *Session) LaunchApp(ctx context.Context, packageName, activity string) (
 		if err != nil {
 			return nil, err
 		}
+		trimmed := strings.TrimSpace(output)
+		if strings.Contains(trimmed, "Error:") || strings.Contains(trimmed, "Error type ") {
+			return nil, fmt.Errorf("APP_LAUNCH_FAILED: %s", trimmed)
+		}
 		s.dirty = true
 		return map[string]any{
 			"serial":    s.serial,
 			"package":   packageName,
 			"component": component,
-			"output":    strings.TrimSpace(output),
+			"output":    trimmed,
 		}, nil
 	}
 	if err := s.ensureSerial(ctx); err != nil {

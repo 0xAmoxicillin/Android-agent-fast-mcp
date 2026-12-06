@@ -788,3 +788,116 @@ func TestLaunchAppWithExplicitActivity(t *testing.T) {
 		t.Fatalf("unexpected component: %+v", output)
 	}
 }
+
+func TestWaitForCombinedTextAndGoneText(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	// Both conditions must hold: Login present, Ready absent.
+	if _, err := session.WaitFor(ctx, 80, "", "Login", "", "Ready", false); err == nil || !strings.Contains(err.Error(), "TIMEOUT") {
+		t.Fatalf("text + present gone_text must not match: %v", err)
+	}
+	if _, err := session.WaitFor(ctx, 500, "", "Login", "", "Missing", false); err != nil {
+		t.Fatalf("text + absent gone_text should match: %v", err)
+	}
+}
+
+func TestBatchTypeRefRejectsAfterMutation(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	batch, err := session.Batch(ctx, []BatchStep{
+		{Action: "snapshot", MaxElements: 10},
+		{Action: "tap", Ref: "e1", Generation: 0},
+		{Action: "type", Text: "abc", Ref: "e1", Generation: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 3 || !strings.Contains(batch.Results[2].Error, "STALE_REF") {
+		t.Fatalf("type ref after mutation must be stale: %+v", batch)
+	}
+}
+
+func TestBatchKeyFailureMarksStale(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
+  *"devices -l"*) echo "List of devices attached"; echo "emulator-5554 device product:test model:test device:test transport_id:1" ;;
+  *"exec-out uiautomator dump"*) cat <<'XML'
+<?xml version="1.0"?><hierarchy><node class="android.widget.Button" text="Login" bounds="[0,0][100,100]" clickable="true" visible-to-user="true"/></hierarchy>
+XML
+  ;;
+  *"shell wm size"*) echo "Physical size: 1080x2400" ;;
+  *"shell wm density"*) echo "Physical density: 440" ;;
+  *"input keyevent"*) echo "keyevent failed" >&2; exit 1 ;;
+  *) echo ok ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	batch, err := session.Batch(context.Background(), []BatchStep{
+		{Action: "snapshot"},
+		{Action: "key", Key: "KEYCODE_HOME"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Results[1].Error == "" || !batch.Stale {
+		t.Fatalf("failed key must invalidate refs: %+v", batch)
+	}
+}
+
+func TestLaunchAppExplicitActivityDetectsAmStartError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "adb")
+	script := `#!/bin/sh
+case "$*" in
+  *"am start -n"*) echo "Error type 3"; echo "Error: Activity class does not exist." ;;
+  *"devices -l"*) echo "List of devices attached"; echo "emulator-5554 device product:test model:test device:test transport_id:1" ;;
+  *"getprop ro.kernel.qemu"*) echo 1 ;;
+  *) echo ok ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := NewSession(Config{ADBPath: path, Serial: "emulator-5554", ScreenshotDir: filepath.Join(dir, "screens")})
+	_, err := session.LaunchApp(context.Background(), "com.example", ".Missing")
+	if err == nil || !strings.Contains(err.Error(), "APP_LAUNCH_FAILED") {
+		t.Fatalf("am start error must fail: %v", err)
+	}
+	if session.dirty {
+		t.Fatal("failed launch must not invalidate the UI")
+	}
+}
+
+func TestForwardListContainsPortExactToken(t *testing.T) {
+	if forwardListContainsPort("emulator-5554 tcp:27183 tcp:27183", 2718) {
+		t.Fatal("tcp:2718 must not match tcp:27183")
+	}
+	if !forwardListContainsPort("emulator-5554 tcp:27183 tcp:27183", 27183) {
+		t.Fatal("exact tcp:27183 should match")
+	}
+}
+
+func TestWaitForPureDelayDoesNotHoldSessionLock(t *testing.T) {
+	session := newFakeSession(t)
+	ctx := context.Background()
+	done := make(chan struct{})
+	go func() {
+		_, _ = session.WaitFor(ctx, 400, "", "", "", "", false)
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	if _, err := session.Status(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("status blocked behind pure wait: %s", time.Since(start))
+	}
+	<-done
+}

@@ -290,7 +290,7 @@ go test -count=1 -race ./...
 go vet ./...
 ```
 
-当前覆盖率：`aam 32.2% / adb 63.8% / config 64.0% / helper 48.5% / ui 83.1%`。新增了 helper 业务错误保活、并发连接、空树回退、checked/selected、优先级裁剪、IPv6 loopback、ADB cancel、截图缩放等回归测试；真实 AVD/MuMu 的 start/stop/ref tap/screenshot/batch/全 App 演示都实际跑过。
+当前覆盖率：`aam 35.2% / adb 63.8% / config 64.0% / helper 48.5% / ui 83.1%`。新增了 helper 业务错误保活、并发连接、空树回退、checked/selected、优先级裁剪、IPv6 loopback、ADB cancel、截图缩放等回归测试；真实 AVD/MuMu 的 start/stop/ref tap/screenshot/batch/全 App 演示都实际跑过。
 
 ## 已知限制
 
