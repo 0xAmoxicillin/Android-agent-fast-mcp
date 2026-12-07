@@ -142,7 +142,7 @@ npx -y android-agent-fast-mcp@0.2.0 --a11y-mode on
 npx -y android-agent-fast-mcp@0.2.0 helper setup
 ```
 
-> npm 包已在 `npm/` 打包并通过本地 `npx` 验证；发布到 npm registry 后上述命令即可直接使用。未发布前请使用下方源码安装。
+> npm 包已发布到 npm registry，可通过 `npx` 直接使用。源码安装方式见下方。
 
 MCP 客户端配置：
 
