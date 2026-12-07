@@ -61,7 +61,7 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	client := mcp.NewClient(&mcp.Implementation{Name: "aam-demo", Version: "0.2.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "aam-demo", Version: "0.2.1"}, nil)
 	session, err := client.Connect(ctx, &mcp.CommandTransport{
 		Command: exec.Command(*mcpBinary, args...),
 	}, nil)
