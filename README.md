@@ -8,6 +8,7 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-7C3AED?style=flat-square)
 ![Tools](https://img.shields.io/badge/tools-7-111827?style=flat-square)
 ![Release](https://img.shields.io/badge/release-v0.2.0-2EA043?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-2EA043?style=flat-square)
 [![CI](https://github.com/0xAmoxicillin/Android-agent-fast-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/0xAmoxicillin/Android-agent-fast-mcp/actions/workflows/ci.yml)
 
 <p>
@@ -295,6 +296,10 @@ go vet ./...
 ## Contributors
 
 - [0xAmoxicillin](https://github.com/0xAmoxicillin)
+
+## License
+
+MIT © 2026 0xAmoxicillin
 
 ## Star History
 

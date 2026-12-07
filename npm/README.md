@@ -23,3 +23,6 @@ MCP client configuration:
 The package bundles native binaries for macOS arm64/amd64, Linux amd64/arm64,
 and Windows amd64. It does not download anything at runtime. Source and
 documentation: https://github.com/0xAmoxicillin/Android-agent-fast-mcp
+
+
+License: MIT

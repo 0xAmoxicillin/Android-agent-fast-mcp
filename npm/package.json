@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "description": "Fast Android emulator control MCP for agents: 7 tools, tree-first, optional accessibility helper.",
   "keywords": ["mcp", "android", "adb", "emulator", "agent", "automation"],
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/0xAmoxicillin/Android-agent-fast-mcp.git"
