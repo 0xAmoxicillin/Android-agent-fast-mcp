@@ -14,7 +14,7 @@
     "aam-mcp": "bin/aam-mcp.js",
     "aam-helper": "bin/aam-helper.js"
   },
-  "files": ["bin", "dist", "README.md"],
+  "files": ["bin", "dist", "README.md", "LICENSE"],
   "engines": {
     "node": ">=18"
   },
