@@ -8,7 +8,6 @@
 本文现在包含 2026-12-05 的**同机竞品实测**，不再是只读 README 的估算。
 
 - **AAM / adb-mcp / mobile-mcp 数据是真实同机实测**：同一台 MuMu（127.0.0.1:16417，Android 12，1440x2560），同一页面，完整 MCP `tools/call` 往返。
-- **Badger 仍未同机实测**：没有找到可复现的公开 MCP 安装方式，本文只保留能力层面的判断。
 - 竞品版本：adb-mcp v0.25.0、mobile-mcp v1.0.21；AAM 当前工作树。
 - `mikechambers/adb-mcp` 是 Adobe 工具 MCP，不是 Android MCP，已排除。
 
@@ -84,7 +83,6 @@ AAM 的 tree/tap/batch 走 a11y helper；截图会尝试 helper，但 MuMu 黑�
 - MuMu 同时缺少 `uiautomator` 和 `monkey`，UI 树只能靠截图降级。
 - 连续启动多个 App 后，MuMu 自身可能冻结；这不是 MCP 单方面的延迟问题，但需要 watchdog/重启策略。
 - 真机暂未接入，当前只验证模拟器。
-- Badger 尚未完成同机基准；adb-mcp 与 mobile-mcp 已完成。
 
 ## 6. 最终产品定位
 

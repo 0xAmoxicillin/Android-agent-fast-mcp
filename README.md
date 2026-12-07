@@ -281,7 +281,6 @@ go vet ./...
 - MuMu 的 `AccessibilityService` 截图可能返回黑帧；AAM 已自动回退 `screencap`。
 - 部分 Android 13+ AVD 对 sideload 无障碍服务有 restricted settings 限制，此时回退 `uiautomator`。
 - v1 不接真机。
-- Badger 尚未完成同机 benchmark；AAM 不宣称所有维度全面领先。
 - `ui.type` 纯 ADB 模式只支持 printable ASCII；helper 模式支持 Unicode。
 
 ---

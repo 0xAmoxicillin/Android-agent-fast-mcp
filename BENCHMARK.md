@@ -186,7 +186,6 @@ App 全量操作：19/19 打开，19/19 点击成功，其中 17/19 使用 UI �
 - AAM 的 tree/tap/batch 走 a11y helper；截图会先尝试 `AccessibilityService.takeScreenshot`，但 MuMu 会返回黑帧，AAM 检测后回退 `screencap -p`，实测约 1–4s。mobile-mcp 截图更快，是因为它在设备上常驻了 `mobilecli` 服务；AAM 不引入额外常驻进程。
 - adb-mcp 的 tree 在 MuMu 上完全不可用（`uiautomator: inaccessible or not found`）；它的 tap/screenshot/batch/swipe 仍可用。
 - 三方 swipe 语义不完全相同：AAM 和 adb-mcp 是 300ms 坐标 swipe，mobile-mcp 是方向 + 距离；mobile-mcp 的 1038ms 包含其自身等待策略。
-- 未测 Badger：没有找到对应的公开 MCP 仓库/可复现安装方式，不把调研数据混进实测。
 
 ### 最终构建 1000 次压测
 
