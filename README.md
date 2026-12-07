@@ -130,6 +130,35 @@ UI 树：  a11y helper  >  uiautomator  >  screenshot
 
 ## 快速开始
 
+### 一键安装（npm / npx）
+
+npm 包内置 macOS / Linux / Windows 二进制，不在运行时下载：
+
+```bash
+# 直接启动 MCP（stdio）
+npx -y android-agent-fast-mcp@0.2.0 --a11y-mode on
+
+# 安装/启用可选 helper
+npx -y android-agent-fast-mcp@0.2.0 helper setup
+```
+
+> npm 包已在 `npm/` 打包并通过本地 `npx` 验证；发布到 npm registry 后上述命令即可直接使用。未发布前请使用下方源码安装。
+
+MCP 客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "android-agent-fast-mcp": {
+      "command": "npx",
+      "args": ["-y", "android-agent-fast-mcp@0.2.0", "--a11y-mode", "on"]
+    }
+  }
+}
+```
+
+### 源码安装
+
 ```bash
 go build -o bin/aam-mcp ./cmd/aam-mcp
 go build -o bin/aam-helper ./cmd/aam-helper

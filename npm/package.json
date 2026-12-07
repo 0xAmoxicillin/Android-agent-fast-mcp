@@ -1,0 +1,27 @@
+{
+  "name": "android-agent-fast-mcp",
+  "version": "0.2.0",
+  "description": "Fast Android emulator control MCP for agents: 7 tools, tree-first, optional accessibility helper.",
+  "keywords": ["mcp", "android", "adb", "emulator", "agent", "automation"],
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xAmoxicillin/Android-agent-fast-mcp.git"
+  },
+  "homepage": "https://github.com/0xAmoxicillin/Android-agent-fast-mcp",
+  "bin": {
+    "android-agent-fast-mcp": "bin/aam-mcp.js",
+    "aam-mcp": "bin/aam-mcp.js",
+    "aam-helper": "bin/aam-helper.js"
+  },
+  "files": ["bin", "dist", "README.md"],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh"
+  }
+}
