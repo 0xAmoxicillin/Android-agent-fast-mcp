@@ -305,4 +305,4 @@ MIT © 2026 0xAmoxicillin
 
 [![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)
 
-> 当前仓库是 private；公开后 star-history.com 会自动显示曲线。
+> Star History 由 star-history.com 提供；仓库已公开，获得 star 后图表会自动更新。

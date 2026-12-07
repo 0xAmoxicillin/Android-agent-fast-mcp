@@ -66,4 +66,4 @@ MCP 클라이언트 설정은 `mcp-config.example.json`을 참고하세요. 평�
 
 [![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)
 
-> Star History is provided by star-history.com. This repository is private, so the chart service cannot read it; the chart will render once the repository is public.
+> Star History is provided by star-history.com. 저장소는 공개되어 있으며, star가 쌓이면 차트가 자동으로 업데이트됩니다.

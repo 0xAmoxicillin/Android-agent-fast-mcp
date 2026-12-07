@@ -67,4 +67,4 @@ Use `mcp-config.example.json` as the MCP client config. Prefer `ui.snapshot mode
 
 [![Star History Chart](https://api.star-history.com/svg?repos=0xAmoxicillin/Android-agent-fast-mcp&type=Date)](https://star-history.com/#0xAmoxicillin/Android-agent-fast-mcp&Date)
 
-> Star History is provided by star-history.com. This repository is private, so the chart service cannot read it; the chart will render once the repository is public.
+> Star History is provided by star-history.com. The repository is public; the chart will fill in as stars arrive.
