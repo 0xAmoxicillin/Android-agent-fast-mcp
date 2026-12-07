@@ -28,23 +28,21 @@ Android Agent Fast MCP(AAM)은 순수 ADB 기반으로 Android 에뮬레이터�
 | 영역 | 결과 |
 |---|---|
 | 도구 수 | 7개 (`session/device/emulator/app/ui/screen/log`) |
-| 탭 | helper 경유 **2~5ms**, 순수 ADB 약 21~38ms |
-| 트리 | helper 사용 시 **10~57ms**, AVD uiautomator 약 2초 |
-| 배치 | 5회 탭 **6ms** (p50) |
+| 탭 | helper 경유 **2~3ms**, 순수 ADB 약 21~38ms |
+| 트리 | helper 사용 시 **50~66ms**, AVD uiautomator 약 2초 |
+| 배치 | 5회 탭 **약 218ms** (직렬 제스처) |
 | 안전성 | generation + dirty + TTL로 오래된 ref 거부 |
 | 폴백 | `a11y > uiautomator > screenshot` 자동 전환 |
 
-## 동작 확인
+## 데모
 
-Android 설정에서 “网络和互联网” 항목을 ref tap으로 눌러 다음 화면으로 이동합니다:
+실제 MuMu 화면 녹화: 설정 → 네트워크 → 뒤로 → `app.stop`; Gmail → `app.stop`; 개발 도구 → CPU → `app.stop`.
 
-| 클릭 전 | 클릭 후 |
-|---|---|
-| ![Settings before](docs/assets/nav-settings-before.png) | ![Settings after](docs/assets/nav-settings-after.png) |
+![AAM live demo](docs/assets/aam-live.gif)
 
 ## 실측
 
-- 사용자 앱 19개 전부 실행 및 클릭 성공(17개는 UI 트리 ref 사용), 이후 `app.stop`.
+- 실행 가능한 사용자 앱 19개 전부 실행·클릭 성공, 이후 `app.stop`.
 - MCP 호출 1000회 / 내부 동작 1800회: **실패 0건**.
 - tap p50 **2.2ms**, tree p50 **50.8ms**, batch(5 taps) p50 **218ms**.
 

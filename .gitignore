@@ -2,7 +2,4 @@ bin/
 demo-runs/
 .DS_Store
 *.log
-gdsds.html
-geminine.html
-*geminine.html
 dist/
