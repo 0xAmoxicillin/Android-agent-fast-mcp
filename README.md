@@ -7,7 +7,7 @@
 ![Go](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat-square&logo=go)
 ![MCP](https://img.shields.io/badge/MCP-stdio-7C3AED?style=flat-square)
 ![Tools](https://img.shields.io/badge/tools-7-111827?style=flat-square)
-![Release](https://img.shields.io/badge/release-v0.2.0-2EA043?style=flat-square)
+![Release](https://img.shields.io/badge/release-v0.3.0-2EA043?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-2EA043?style=flat-square)
 [![CI](https://github.com/0xAmoxicillin/Android-agent-fast-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/0xAmoxicillin/Android-agent-fast-mcp/actions/workflows/ci.yml)
 
@@ -17,9 +17,9 @@
 
 </div>
 
-AAM 是一个面向 Android 模拟器的轻量 MCP：**7 个工具、默认纯 ADB、可选无障碍 helper**。它不做反编译、Frida、抓包；它只负责让 Agent 连得快、看得快、点得准、出错能恢复。
+AAM 是一个面向 Android 模拟器的轻量 MCP：**7 个工具、默认纯 ADB、可选无障碍 helper**。它自身不做反编译、Frida、抓包；需要安全分析时，可通过可选的 `badger` 网关把 Badger 安全套件（APK/JADX、Frida、抓包、审计报告）按需接入同一个 MCP 入口——**快的手 + 安全工具箱**。
 
-> 当前版本：**v0.2.0** · [Release](https://github.com/0xAmoxicillin/Android-agent-fast-mcp/releases/tag/v0.2.0) · 仅支持模拟器
+> 当前版本：**v0.3.0** · [Release](https://github.com/0xAmoxicillin/Android-agent-fast-mcp/releases/tag/v0.3.0) · 仅支持模拟器
 
 ---
 
@@ -61,6 +61,7 @@ Agent 已经很会思考，但操作 Android 经常卡在“手”上：
 | 能力 | 结果 |
 |---|---|
 | **工具面小** | 7 个顶层工具：`session` / `device` / `emulator` / `app` / `ui` / `screen` / `log` |
+| **安全网关（可选）** | 1 个 `badger` 网关工具按需调用 Badger 68 个安全工具；未配置网关时仍是 7 工具、零依赖，显式传 `--badger-mcp` / `--badger-url`（或 `BADGER_MCP_*` 环境变量）后才是 8 个工具 |
 | **点得快** | helper tap p50 **2–3ms**；纯 ADB tap p50 约 21–38ms |
 | **看得快** | MuMu + helper tree p50 **50–66ms**；AVD uiautomator 约 2s |
 | **MuMu 可用** | 没有 `uiautomator` 也能拿 UI 树；helper 失败自动回退截图 |
@@ -113,6 +114,7 @@ flowchart LR
     D --> E
     B --> F[Session state<br/>generation / refs / capabilities]
     F --> B
+    B -->|optional badger gateway| G[Badger MCP<br/>APK · Frida · proxy · audit]
 ```
 
 后端优先级：
@@ -137,10 +139,10 @@ npm 包内置 macOS / Linux / Windows 二进制，不在运行时下载：
 
 ```bash
 # 直接启动 MCP（stdio）
-npx -y android-agent-fast-mcp@0.2.0 --a11y-mode on
+npx -y android-agent-fast-mcp@0.3.0 --a11y-mode on
 
 # 安装/启用可选 helper
-npx -y android-agent-fast-mcp@0.2.0 helper setup
+npx -y android-agent-fast-mcp@0.3.0 helper setup
 ```
 
 > npm 包已发布到 npm registry，可通过 `npx` 直接使用。源码安装方式见下方。
@@ -152,11 +154,35 @@ MCP 客户端配置：
   "mcpServers": {
     "android-agent-fast-mcp": {
       "command": "npx",
-      "args": ["-y", "android-agent-fast-mcp@0.2.0", "--a11y-mode", "on"]
+      "args": ["-y", "android-agent-fast-mcp@0.3.0", "--a11y-mode", "on"]
     }
   }
 }
 ```
+
+启用可选 Badger 安全网关（仍然是单个 MCP 入口；工具数 7 → 8）：
+
+```json
+{
+  "mcpServers": {
+    "android-agent-fast-mcp": {
+      "command": "npx",
+      "args": [
+        "-y", "android-agent-fast-mcp@0.3.0",
+        "--a11y-mode", "on",
+        "--badger-mcp", "/Applications/Badger.app/Contents/MacOS/Badger"
+      ]
+    }
+  }
+}
+```
+
+> `badger` 网关参数自 0.3.0 起提供；完整配置见 [mcp-config.badger.example.json](mcp-config.badger.example.json)。
+
+- 网关默认关闭，必须显式配置（`--badger-mcp` / `--badger-url` 或 `BADGER_MCP_BIN` / `BADGER_MCP_URL`）；`--no-badger` 可忽略这些配置强制关闭。
+- `--badger-url http://127.0.0.1:8765/mcp` 可连接正在运行的 Badger GUI 的 MCP HTTP 服务，共享 GUI 会话里的设备/代理/Frida/流量状态。
+- `--badger-timeout`（默认 300s）；环境变量 `BADGER_MCP_BIN` / `BADGER_MCP_URL` 等价。
+- 网关懒启动：未调用 `badger` 工具时不会启动 Badger 子进程，AAM 的启动与 7 个原生工具保持毫秒级。
 
 ### 源码安装
 
@@ -220,6 +246,7 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 | `ui` | `snapshot`, `tap`, `type`（支持 `ref`）, `key`, `swipe`, `scroll`, `wait`, `batch` |
 | `screen` | `capture` |
 | `log` | `tail`, `crash` |
+| `badger`（可选） | `status`, `list`, `help`, `call` — 安全网关：APK/JADX 分析、源码/设备/流量审计、Frida Hook、MITM 代理、API 探测、报告 |
 
 `ui.snapshot`：
 
@@ -229,6 +256,38 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 - 默认过滤 `com.android.systemui` 噪声；需要时传 `include_system_ui=true`。
 
 `ui.wait` 支持 `text`、`resource_id`、`gone_text`，helper 可用时约 120ms 轮询 UI，超时返回 `TIMEOUT`。`ui.type` 可传 `ref` + `generation` 先聚焦目标元素再输入。
+
+### 可选：`badger` 安全网关（单 MCP 入口）
+
+不把 Badger 的 68 个工具平铺进 `tools/list`，而是增加 1 个 action 式 `badger` 网关工具：
+
+| action | 说明 |
+|---|---|
+| `status` | 网关状态、Badger 版本、工具数、serial 同步状态 |
+| `list` | 精简目录（按 `apk` / `source` / `audit` / `frida` / `traffic` / `automation` / `device` / `other` 分组；默认隐藏 18 个与 AAM 重复的设备控制工具：`ui_*`、`app_list/app_launch/app_stop`、`logcat_*`、`adb_devices/adb_connect/select_device`、`emulator_*`、`screen_capture`；`all=true` 或 `group="overlap"` 可列出） |
+| `help` | 某个 Badger 工具的完整 JSON schema |
+| `call` | 透传调用 Badger 工具，原样返回 `structuredContent` / `isError` |
+
+工作方式：
+
+- Agent 用 AAM 的 `session/device/emulator/app/ui/screen/log` 做快速观察与操作；遇到 APK、源码审计、Frida、抓包、API 探测、报告等需求时自己调 `badger`（典型顺序：`badger(action="list")` → `badger(action="help", tool=...)` → `badger(action="call", tool=..., args={...})`）。
+- **设备自动同步**：AAM 的 serial 变化时，网关在后续任意 `badger(action="call")` 前自动执行一次 Badger `select_device`（成功同步后缓存；同步失败不阻塞主调用，会记录 `serial_sync_error` 并在下次调用重试）。
+- **懒启动 + 自动恢复**：第一次调用 `badger` 才启动 Badger 子进程；子进程退出后，下一次 `badger` 调用会先检测到进程已退出并透明重连再发送请求（若子进程在调用过程中退出，该次返回 `BADGER_ERROR`，再下一次自动恢复）；超时杀掉子进程并由 `--badger-timeout` 控制。
+- **质量不变**：经网关调 `apk_security_audit` 与直连 Badger 的结果逐字节一致。
+
+实测（MuMu Android 12，1440×2560，Badger v1.3.8，完整 MCP `tools/call` 往返）：
+
+| 指标 | AAM（启用网关） | 直连 Badger |
+|---|---:|---:|
+| initialize（懒启动，未调 `badger` 时 Badger 子进程数 0） | 13–33 ms（无网关基线 10 ms） | 727 ms |
+| `tools/list` | **8 个 / 6.8 KB** | 68 个 / 43 KB |
+| `badger(list)` 热态 | 1–3 ms（默认 50 工具 17 KB；`group="audit"` 4.5 KB；`all=true` 68 工具 20 KB） | — |
+| `badger(status)` 首次（含启动 Badger）/ 热态 | 478–540 ms / 0.8–0.9 ms | — |
+| 网关透传净开销（`crypto_transform` p50） | **+0.2 ms** | — |
+| `badger call apk_security_audit` | 26–47 ms，结果与直连同字节 | 17 ms（同机单次） |
+| 混合工作流（同一入口） | `app.launch` 176 ms → `ui.snapshot` 63 元素 → `device_security_audit` 884 ms → `apk_security_audit` 32 ms 全部成功 | — |
+
+AAM 的 7 个原生工具不经过网关，没有额外一跳；开启网关后 `initialize` 仍然不启动 Badger 子进程，AAM 退出时自动回收。完整数据见 [BENCHMARK.md](BENCHMARK.md)。
 
 ---
 
@@ -250,6 +309,7 @@ helper 是高权限无障碍服务：能读取全屏、注入手势。只在测�
 - `app.install` 默认关闭，需 `--allow-install`。
 - emulator wipe 需 `--allow-wipe`。
 - 不提供通用 `adb shell`；不把 JADX / Frida / 抓包塞进 MCP。
+- `badger` 网关是显式 opt-in：启用后会把 Badger 的全套能力（包括 `adb_shell`、本地 APK 文件读取、`app_install`、Frida/代理等）委托给 MCP 客户端，只在授权的测试模拟器/设备上启用；未配置时不注册该工具。
 
 ---
 

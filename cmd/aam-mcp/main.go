@@ -10,24 +10,29 @@ import (
 	"time"
 
 	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/aam"
+	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/badger"
 	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/config"
 	"github.com/0xAmoxicillin/android-agent-fast-mcp/internal/helper"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	var (
-		adbPath      = flag.String("adb", "adb", "adb executable path")
-		emulatorPath = flag.String("emulator", "", "Android emulator executable path")
-		serial       = flag.String("serial", "", "default device serial")
-		screenshot   = flag.String("screenshot-dir", "", "screenshot output directory")
-		allowInstall = flag.Bool("allow-install", false, "allow app.install")
-		allowWipe    = flag.Bool("allow-wipe", false, "allow emulator wipe-data")
-		a11yPort     = flag.Int("a11y-port", 0, "optional host-side accessibility helper TCP port (0 disables; auto-picks a free port on conflict)")
-		a11yMode     = flag.String("a11y-mode", "", "accessibility helper mode: ask, on, or off (default: ask on first run)")
-		showVersion  = flag.Bool("version", false, "print version")
+		adbPath       = flag.String("adb", "adb", "adb executable path")
+		emulatorPath  = flag.String("emulator", "", "Android emulator executable path")
+		serial        = flag.String("serial", "", "default device serial")
+		screenshot    = flag.String("screenshot-dir", "", "screenshot output directory")
+		allowInstall  = flag.Bool("allow-install", false, "allow app.install")
+		allowWipe     = flag.Bool("allow-wipe", false, "allow emulator wipe-data")
+		a11yPort      = flag.Int("a11y-port", 0, "optional host-side accessibility helper TCP port (0 disables; auto-picks a free port on conflict)")
+		a11yMode      = flag.String("a11y-mode", "", "accessibility helper mode: ask, on, or off (default: ask on first run)")
+		badgerMCP     = flag.String("badger-mcp", "", "path to Badger MCP executable; enables the badger security gateway (env BADGER_MCP_BIN)")
+		badgerURL     = flag.String("badger-url", "", "URL of a running Badger MCP HTTP server, e.g. http://127.0.0.1:8765/mcp (env BADGER_MCP_URL)")
+		badgerTimeout = flag.Int("badger-timeout", 300, "timeout in seconds for Badger gateway tool calls")
+		noBadger      = flag.Bool("no-badger", false, "disable the Badger gateway (ignores --badger-* flags and BADGER_MCP_* env)")
+		showVersion   = flag.Bool("version", false, "print version")
 	)
 	flag.Parse()
 
@@ -91,6 +96,20 @@ func main() {
 		Version: version,
 	}, nil)
 	aam.Register(server, session)
+	badgerBin, badgerEndpoint := resolveBadgerGateway(*badgerMCP, *badgerURL, *noBadger)
+	if badgerBin != "" || badgerEndpoint != "" {
+		bridge := badger.New(badger.Config{
+			BinaryPath:   badgerBin,
+			URL:          badgerEndpoint,
+			ADBPath:      *adbPath,
+			EmulatorPath: *emulatorPath,
+			Timeout:      time.Duration(*badgerTimeout) * time.Second,
+			Serial:       session.SelectedSerial,
+		})
+		defer bridge.Close()
+		badger.Register(server, bridge)
+		log.Printf("badger gateway enabled (%s), lazy start on first badger call", bridge.Mode())
+	}
 	if mode == "ask" {
 		go promptHelper(server, session, port)
 	}
@@ -98,6 +117,25 @@ func main() {
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// resolveBadgerGateway picks the Badger backend from explicit flags or
+// environment variables.  The gateway stays disabled unless the user opts in;
+// explicit flags win over env, and --no-badger disables it entirely.
+func resolveBadgerGateway(binFlag, urlFlag string, disabled bool) (string, string) {
+	if disabled {
+		return "", ""
+	}
+	bin := strings.TrimSpace(binFlag)
+	endpoint := strings.TrimSpace(urlFlag)
+	if bin == "" && endpoint == "" {
+		bin = strings.TrimSpace(os.Getenv("BADGER_MCP_BIN"))
+		endpoint = strings.TrimSpace(os.Getenv("BADGER_MCP_URL"))
+	}
+	if endpoint != "" {
+		bin = ""
+	}
+	return bin, endpoint
 }
 
 // promptHelper asks the user once, through MCP form elicitation, whether to

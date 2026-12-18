@@ -1,6 +1,6 @@
 {
   "name": "android-agent-fast-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Fast Android emulator control MCP for agents: 7 tools, tree-first, optional accessibility helper.",
   "keywords": ["mcp", "android", "adb", "emulator", "agent", "automation"],
   "license": "MIT",

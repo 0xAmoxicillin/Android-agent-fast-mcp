@@ -242,3 +242,61 @@ p50 66.7ms（batch 串行手势与 tree 长尾拉高了混合中位数）
 ```
 
 说明：batch 5 taps 约 218ms 是手势串行的物理成本；单次 tap 仍约 2–3ms。tree 为空的 3 个包按设计回退坐标点击，未失败。
+
+
+## 2026-12-18 Badger 网关实测（单 MCP 入口：AAM 手 + Badger 安全工具箱）
+
+Environment:
+
+- MuMuPlayer（`127.0.0.1:16417`，Android 12，1440×2560，2304FPN6DC），a11y helper 已启用。
+- 新 `aam-mcp`（本工作树，`--a11y-mode on --badger-mcp <Badger v1.3.8 wrapper> --badger-timeout 180`）。
+- Badger v1.3.8 以源码模式（`.venv/bin/python main.py --mcp`）运行；同一套实验结果也和 HTTP 模式（`--http 127.0.0.1:18765`）核对过。
+- Client：Python stdio MCP client；每个样本是完整 JSON-RPC `tools/call` 往返。
+
+### 入口与懒启动
+
+| 项 | 结果 |
+|---|---:|
+| 冷启动 initialize（网关已配置，尚未调 `badger`） | **13–33 ms**（两次实测；无网关基线 10 ms；`badger` 子进程数 0） |
+| `tools/list` | **8 个 / 6.8 KB**（基线 7 个 / 5.7 KB；Badger 68 个 / 43 KB） |
+| 首次 `badger(action="status")`（懒启动 Badger + 握手 + tools/list） | 478–540 ms |
+| 热态 `badger(status)` | 0.8–0.9 ms |
+| 首次 `badger(action="call")`（含一次 `select_device` 同步） | 291–333 ms；Badger 子进程数 1 → 结束时 0 |
+
+### 目录与透传开销
+
+| 项 | 结果 |
+|---|---:|
+| `badger(list)` 默认（50 个工具，隐藏 18 个与 AAM 重复的设备控制工具：ui/app/logcat/adb/emulator/screen） | 2.0–2.9 ms / 17.2 KB |
+| `badger(list, group="audit")` | 1.1 ms / 4.5 KB |
+| `badger(list, all=true)`（68 个工具） | 1.4 ms / 20.1 KB |
+| `badger(help, tool="apk_analyze")` | 0.4 ms，返回完整 input schema |
+| 网关透传净开销（`crypto_transform`，n=20，p50） | **+0.2 ms**（两次：0.37–0.42 ms vs 直连 0.19–0.20 ms；0.56 ms vs 0.32 ms） |
+| `select_device` 同步次数（多次调用 / serial 不变） | 1 次（缓存） |
+
+### 质量一致性
+
+- `apk_security_audit(apk_path=trinea.apk)`：经网关 26–47 ms，直连 17 ms；两边 `structuredContent` JSON **完全相等**（`gateway_apk_audit.json == direct_apk_audit.json`），summary 为 high 5 / total 5。
+- 缺少必填参数（`apk_analyze {}`）：Badger 的 `package 与 apk_path 至少提供一个` 以 `isError` 原样返回。
+- `screen_capture` 的 image 内容经网关后是**单层 base64 的合法 PNG**（`\x89PNG` 头，解码后字节数与 `structuredContent.bytes` 一致）。
+- 未知工具：网关本地返回 `UNKNOWN_TOOL` 并提示先调 `list`。
+
+### 单入口混合工作流（同一 AAM stdio 会话）
+
+| 步骤 | 工具 | 耗时 |
+|---|---|---:|
+| 选择设备 | `device select` | 123 ms |
+| 启动 Settings | `app launch` | 176 ms |
+| 观察页面 | `ui snapshot mode=auto` | 340 ms（63 元素，source=a11y） |
+| 5 次点击 | `ui tap` | 3–45 ms（helper；设备状态相关） |
+| 回桌面 | `ui key KEYCODE_HOME` | 2.3 ms |
+| 设备审计 | `badger call device_security_audit` | 884 ms（serial 已自动同步，ok，2 findings） |
+| 安全清单 | `badger call security_checklist` | 3.9 ms（41 项） |
+| APK 审计 | `badger call apk_security_audit` | 32 ms |
+
+### HTTP 模式（连接运行中的 Badger GUI MCP）
+
+- `--badger-url http://127.0.0.1:18765/mcp`：`badger status` 6.7–7.7 ms，`list(group=audit)` 4.5 KB，`call system_status` 128–133 ms（serial 同步成功），`call crypto_transform` 1.3–1.5 ms 输出 `hello world!`。
+- 注意：`127.0.0.1:8765` 在测试机被其它服务占用，测试改用 18765；文档示例仍用 Badger 默认 8765。
+
+结论：AAM 保持 7 个原生工具与毫秒级热路径；`badger` 网关只在需要时懒启动 Badger，透传开销约 0.2 ms，`apk_security_audit` 的结果与直连逐字节一致（其余工具未逐一做字节级比对；错误/缺参、未知工具、image 内容透传均已验证），因此“速度由 AAM 承担、安全能力由 Badger 补齐、Agent 按需调用”的单入口架构成立。
