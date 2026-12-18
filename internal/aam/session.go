@@ -591,6 +591,13 @@ func (s *Session) ListDevices(ctx context.Context) ([]adb.Device, error) {
 	return s.listDevices(ctx, true)
 }
 
+// SelectedSerial returns the device serial selected for this session, or "".
+func (s *Session) SelectedSerial() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.serial
+}
+
 func (s *Session) Select(ctx context.Context, serial string) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

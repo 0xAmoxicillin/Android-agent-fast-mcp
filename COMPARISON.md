@@ -31,7 +31,7 @@
 | `iksnerd/adb-mcp` | Android | 81 | Android 工具非常全，AVD/日志/Gradle/生物识别等 | 工具多，Agent 选择成本高；MuMu 上拿不到 tree |
 | `minhalvp/android-pilot` | Android | 7 | 轻、元素 ref、工具面小 | alpha；功能面窄 |
 | `appium/appium-mcp` | Android + iOS | 约 31 | 标准 WebDriver/Appium 自动化，稳定测试体系 | 依赖重、启动慢，不适合临时快速控制 |
-| **Badger** | Android | 59 | JADX、Frida、抓包、APK 分析、报告 | 不是轻量点击层；架构更重 |
+| **Badger**（可经 AAM `badger` 网关按需接入） | Android | 68 | JADX、Frida、抓包、APK 分析、报告、自动化工作流 | 不是轻量点击层；架构更重、启动慢（~0.7s）；通过 AAM 网关后仍是 8 工具单入口 |
 
 竞品的“工具面”和“优势”来自仓库文档/源码，不代表已经完成同一设备上的延迟实测。
 
@@ -97,7 +97,7 @@ AAM 的 tree/tap/batch 走 a11y helper；截图会尝试 helper，但 MuMu 黑�
 - **AAM**：Android 模拟器快速控制
 - **mobile-mcp**：跨平台/真机扩展参考
 - **iksnerd/adb-mcp**：Android 专用能力库参考
-- **Badger**：逆向、Frida、抓包、APK 分析 sidecar
+- **Badger**：逆向、Frida、抓包、APK 分析 sidecar；已被 AAM 的 `badger` 网关按需接入为“安全工具箱”（单 MCP 入口，默认隐藏与 AAM 重复的 18 个设备控制工具（ui/app/logcat/adb/emulator/screen））
 - **Appium**：稳定回归测试
 
 ## 7. 下一步验收

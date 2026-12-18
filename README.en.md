@@ -16,6 +16,8 @@
 
 Android Agent Fast MCP (AAM) is a lightweight MCP server that gives an agent **7 tools** to observe and control Android emulators over pure ADB, with an optional accessibility helper for emulators without `uiautomator`.
 
+An optional **`badger` gateway** turns AAM into a single MCP entry point: the same 7 fast control tools, plus on-demand access to the Badger Android security workbench (APK/JADX analysis, Frida hooks, MITM proxy, traffic/API audits, reports) through one extra `badger` tool.
+
 ## Why
 
 - `uiautomator dump` takes ~2s on AVD and blocks the agent's observation loop.
@@ -34,6 +36,7 @@ Android Agent Fast MCP (AAM) is a lightweight MCP server that gives an agent **7
 | Screenshot | ~1–4s on MuMu (helper black-frame fallback to ADB) |
 | Safety | generation + dirty + TTL, no silent stale-ref taps |
 | Fallback | `a11y > uiautomator > screenshot`; automatic fallback |
+| Security gateway (optional) | 1 `badger` tool -> 68 Badger tools on demand; lazy start, +0.2 ms proxy overhead; 7 tools unless explicitly configured (flag or `BADGER_MCP_*` env) |
 
 ## Demo
 
@@ -58,6 +61,25 @@ bin/aam-helper setup
 ```
 
 Use `mcp-config.example.json` as the MCP client config. Prefer `ui.snapshot mode=tree`; use screenshot only for Canvas/WebView/game UI or visual evidence.
+
+### Optional: Badger security gateway
+
+```json
+{
+  "mcpServers": {
+    "android-agent-fast-mcp": {
+      "command": "npx",
+      "args": ["-y", "android-agent-fast-mcp@0.3.0", "--a11y-mode", "on",
+               "--badger-mcp", "/Applications/Badger.app/Contents/MacOS/Badger"]
+    }
+  }
+}
+```
+
+> The `badger` gateway flags are available from 0.3.0; see [mcp-config.badger.example.json](mcp-config.badger.example.json).
+- `--badger-mcp <path>` (stdio child, lazy start) or `--badger-url http://127.0.0.1:8765/mcp` (running Badger GUI MCP HTTP); the gateway is opt-in and stays off unless configured; `--no-badger` ignores env/flag configuration. Enabling it delegates Badger's full toolset (adb shell, local file reads, install, Frida/proxy) to the MCP client — authorized test emulators only.
+- `badger` actions: `status`, `list` (compact grouped catalog; 18 overlapping device-control tools hidden by default), `help` (full schema), `call` (pass-through with `structuredContent` / `isError` preserved).
+- AAM syncs its selected serial into Badger automatically; an `apk_security_audit` result via the gateway is byte-identical to direct Badger.
 
 ## Contributors
 
